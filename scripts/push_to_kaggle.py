@@ -43,6 +43,7 @@ def make_kernel_runner(
     train_device="xla",
     training_script="src/train.py",
     model_config="configs/models/bert_reader.yaml",
+    batch_size=None,
 ):
     encoded_lines = textwrap.wrap(archive_b64, width=100)
     archive_literal = "\n".join(f'    "{line}"' for line in encoded_lines)
@@ -60,6 +61,7 @@ def make_kernel_runner(
         TRAIN_DEVICE = "__TRAIN_DEVICE__"
         TRAINING_SCRIPT = "__TRAINING_SCRIPT__"
         MODEL_CONFIG = "__MODEL_CONFIG__"
+        BATCH_SIZE = __BATCH_SIZE__
         PROJECT_ARCHIVE = (
             __ARCHIVE_LITERAL__
         )
@@ -128,6 +130,8 @@ def make_kernel_runner(
             command = [sys.executable, TRAINING_SCRIPT, "--device", TRAIN_DEVICE]
             if TRAINING_SCRIPT == "src/train.py":
                 command.extend(["--model-config", MODEL_CONFIG])
+                if BATCH_SIZE is not None:
+                    command.extend(["--batch-size", str(BATCH_SIZE)])
             subprocess.run(
                 command,
                 cwd=project_dir,
@@ -143,6 +147,7 @@ def make_kernel_runner(
     runner = runner.replace("__ARCHIVE_LITERAL__", archive_literal)
     runner = runner.replace("__TRAINING_SCRIPT__", training_script)
     runner = runner.replace("__MODEL_CONFIG__", model_config)
+    runner = runner.replace("__BATCH_SIZE__", repr(batch_size))
     return runner.replace("__TRAIN_DEVICE__", train_device)
 
 
@@ -159,6 +164,7 @@ def write_kernel_bundle(
     accelerator="tpu",
     training_script="src/train.py",
     model_config="configs/models/bert_reader.yaml",
+    batch_size=None,
 ):
     if accelerator not in {"gpu", "cpu", "tpu"}:
         raise ValueError(f"Unsupported Kaggle accelerator: {accelerator}")
@@ -169,6 +175,7 @@ def write_kernel_bundle(
             train_device="xla" if accelerator == "tpu" else "auto",
             training_script=training_script,
             model_config=model_config,
+            batch_size=batch_size,
         ),
         encoding="utf-8",
     )
@@ -254,6 +261,11 @@ def parse_args():
         help="Joint QA reader to train: fine-tuned BERT baseline or graph-enhanced GAT.",
     )
     parser.add_argument(
+        "--batch-size",
+        type=int,
+        help="Override the model config batch size for the joint QA reader.",
+    )
+    parser.add_argument(
         "--staging-dir",
         type=Path,
         help="Keep the generated upload files in this directory for inspection.",
@@ -261,6 +273,10 @@ def parse_args():
     arguments = parser.parse_args()
     if arguments.transformer_baseline and arguments.reader != "bert":
         parser.error("--transformer-baseline cannot be combined with --reader gat")
+    if arguments.batch_size is not None and arguments.batch_size < 1:
+        parser.error("--batch-size must be a positive integer")
+    if arguments.transformer_baseline and arguments.batch_size is not None:
+        parser.error("--batch-size is currently supported only for the joint QA reader")
     if not arguments.kernel_id or arguments.kernel_id.count("/") != 1:
         parser.error("--kernel-id must be Kaggle's owner/slug, or set KAGGLE_KERNEL_ID")
     owner, slug = arguments.kernel_id.split("/", maxsplit=1)
@@ -296,6 +312,7 @@ def main():
             accelerator=accelerator,
             training_script=training_script,
             model_config=model_config,
+            batch_size=arguments.batch_size,
         )
         subprocess.run(build_push_command(staging_dir, accelerator), check=True)
     else:
@@ -309,6 +326,7 @@ def main():
                 accelerator=accelerator,
                 training_script=training_script,
                 model_config=model_config,
+                batch_size=arguments.batch_size,
             )
             subprocess.run(build_push_command(staging_dir, accelerator), check=True)
 

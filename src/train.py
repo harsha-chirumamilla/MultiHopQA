@@ -57,6 +57,15 @@ def build_model_and_tokenizer(model_config, device, is_master=True):
         print(f"Loading tokenizer and text encoder: {model_name}")
     tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
     encoder = AutoModel.from_pretrained(model_name)
+    if device.type == "cuda" and model_config.get("gradient_checkpointing", False):
+        encoder.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
+        if is_master:
+            print(
+                "Enabled encoder gradient checkpointing to reduce CUDA memory use "
+                "(with some extra compute per training step)."
+            )
     model = HotpotQAReader(
         encoder=encoder,
         use_graph=model_config["use_graph"],
@@ -200,7 +209,15 @@ def xla_worker(index, arguments, model_config, train_file, validation_file):
     rank = index
     world_size = xr.world_size()
     is_master = rank == 0
-    local_batch_size = model_config.get("per_device_batch_size", 1)
+    if arguments.batch_size is None:
+        local_batch_size = model_config.get("per_device_batch_size", 1)
+    else:
+        if arguments.batch_size % world_size != 0:
+            raise ValueError(
+                f"--batch-size ({arguments.batch_size}) must be divisible by "
+                f"the TPU worker count ({world_size})."
+            )
+        local_batch_size = arguments.batch_size // world_size
     global_batch_size = local_batch_size * world_size
 
     set_seed(model_config["seed"])
@@ -295,6 +312,15 @@ def parse_args():
         default="auto",
         help="Training backend. Auto prefers a detected TPU, then CUDA, then CPU.",
     )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help=(
+            "Override the configured batch size. On CUDA this is the total batch "
+            "split across visible GPUs; on TPU it is the global batch size."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -305,6 +331,10 @@ def main():
         load_config(arguments.model_config),
         arguments.graph_mode,
     )
+    if arguments.batch_size is not None:
+        if arguments.batch_size < 1:
+            raise ValueError("--batch-size must be a positive integer.")
+        model_config["batch_size"] = arguments.batch_size
     print(
         f"Training {'GAT-enhanced reader' if model_config['use_graph'] else 'BERT reader baseline'} "
         f"with graph mode: {arguments.graph_mode}"

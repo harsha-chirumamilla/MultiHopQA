@@ -10,7 +10,7 @@ dropout: 0.1
 answer_support_bias: 1.0
 support_top_k: 2
 max_answer_length: 30
-batch_size: 1
+batch_size: 16
 per_device_batch_size: 1
 epochs: 3
 learning_rate: 0.00002

@@ -98,6 +98,15 @@ python scripts/push_to_kaggle.py \
 
 The default `--reader bert` runs the fine-tuned BERT reference model. Add
 `--transformer-baseline` to run the older support-only experiment.
+For example, push the BERT reader to a Kaggle GPU and override its configured
+batch size with 4:
+
+```bash
+python scripts/push_to_kaggle.py \
+  --kernel-id YOUR_KAGGLE_USERNAME/MultihopQA \
+  --gpu \
+  --batch-size 4
+```
 
 The kernel prepares HotpotQA if the processed splits are missing. Training
 artifacts are written under
