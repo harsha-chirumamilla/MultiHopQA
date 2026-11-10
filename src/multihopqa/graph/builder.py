@@ -1,11 +1,7 @@
 """Build sentence graphs for one HotpotQA question."""
 
-from multihopqa.graph.entity_extraction import LEGACY_COMMON_SENTENCE_STARTS
 from multihopqa.graph.entity_extraction import extract_entities
 from multihopqa.graph.entity_normalization import normalize_entity
-
-
-GRAPH_MODES = ("current", "legacy")
 
 
 def _set_undirected_edge(adjacency, first, second):
@@ -41,34 +37,6 @@ def _contains_phrase(tokens, phrase_tokens):
         tokens[start : start + phrase_length] == phrase_tokens
         for start in range(len(tokens) - phrase_length + 1)
     )
-
-
-def _build_legacy_adjacency(sentence_nodes):
-    """Reproduce the original title/entity clique graph for comparisons."""
-    node_count = len(sentence_nodes)
-    adjacency = [[False for _ in range(node_count)] for _ in range(node_count)]
-    entity_to_nodes = {}
-
-    for node_index, node in enumerate(sentence_nodes):
-        entities = extract_entities(
-            node["text"],
-            sentence_start_stopwords=LEGACY_COMMON_SENTENCE_STARTS,
-            filter_acronym_openers=False,
-        )
-        title = normalize_entity(node.get("title", ""))
-        if title:
-            entities.add(title)
-
-        adjacency[node_index][node_index] = True
-        for entity in entities:
-            entity_to_nodes.setdefault(entity, []).append(node_index)
-
-    for node_indexes in entity_to_nodes.values():
-        for first in node_indexes:
-            for second in node_indexes:
-                adjacency[first][second] = True
-
-    return adjacency
 
 
 def _build_current_adjacency(sentence_nodes):
@@ -129,18 +97,6 @@ def _build_current_adjacency(sentence_nodes):
     return adjacency
 
 
-def build_adjacency(sentence_nodes, graph_mode="current"):
-    """Return a symmetric adjacency matrix for one question's sentence nodes.
-
-    The current graph uses the lowest-index sentence in each article as a
-    context hub, links title mentions to the referenced article hub, and links
-    repeated normalized name phrases through a representative sentence.
-    ``legacy`` is available for controlled comparisons with the original graph.
-    """
-    if graph_mode == "current":
-        return _build_current_adjacency(sentence_nodes)
-    if graph_mode == "legacy":
-        return _build_legacy_adjacency(sentence_nodes)
-    raise ValueError(
-        f"Unknown graph mode {graph_mode!r}; expected one of {GRAPH_MODES}."
-    )
+def build_adjacency(sentence_nodes):
+    """Build a sentence graph with article hubs and entity links."""
+    return _build_current_adjacency(sentence_nodes)

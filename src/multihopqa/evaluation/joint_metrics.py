@@ -1,8 +1,4 @@
-"""Combine answer and supporting-fact scores into joint QA scores."""
-
-
 def joint_scores(answer, support):
-    """Return joint exact match and joint F1 from two score tuples."""
     answer_em, answer_precision, answer_recall, _ = answer
     support_em, support_precision, support_recall, _ = support
 

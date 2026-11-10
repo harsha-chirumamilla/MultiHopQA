@@ -1,5 +1,3 @@
-"""Download and prepare the complete HotpotQA distractor train/validation data."""
-
 import argparse
 
 from multihopqa.data.hotpotqa import prepare_hotpotqa

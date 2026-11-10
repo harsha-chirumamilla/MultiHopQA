@@ -1,5 +1,3 @@
-"""Fine-tuned BERT reader with an optional sentence graph reasoning layer."""
-
 import torch
 from torch import nn
 
@@ -7,12 +5,7 @@ from multihopqa.models.gat_layer import GraphAttentionLayer
 
 
 class HotpotQAReader(nn.Module):
-    """Jointly predict an answer and supporting facts from overlapping windows.
-
-    Setting ``use_graph=False`` gives the controlled BERT reader baseline.
-    Setting it to true adds sentence-level graph propagation while keeping the
-    encoder, heads, inputs, labels, and losses identical.
-    """
+    """Predict answer type, span, and supporting facts from BERT windows."""
 
     def __init__(
         self,
@@ -51,7 +44,6 @@ class HotpotQAReader(nn.Module):
         self.end_head = nn.Linear(self.encoder_size, 1)
 
     def _pool_sentences(self, token_states, token_sentence_ids, node_count):
-        """Mean-pool every visible sentence across all overlapping windows."""
         batch_size, window_count, sequence_length, hidden_size = token_states.shape
         sentence_states = []
         sentence_counts = []

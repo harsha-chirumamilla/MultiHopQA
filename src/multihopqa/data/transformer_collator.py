@@ -1,11 +1,7 @@
-"""Collate HotpotQA examples as one question-context transformer sequence."""
-
 import torch
 
 
 class TransformerSupportCollator:
-    """Serialize all evidence sentences and map tokens back to their sentences."""
-
     def __init__(self, tokenizer, max_sequence_length=512):
         if not getattr(tokenizer, "is_fast", False):
             raise ValueError("The transformer support baseline needs a fast tokenizer.")

@@ -28,14 +28,28 @@ The first run caches the source dataset in
 By default, this includes 90,447 training examples and 7,405 validation
 examples. Each JSONL record contains a question, answer, question type,
 difficulty, sentence nodes, and supporting-fact labels. Sentence nodes retain
-their paragraph title and original sentence index. Dataset settings are in
-`configs/data/hotpotqa_distractor.yaml`.
+their paragraph title and original sentence index. Span-answer records also
+retain all case-insensitive source occurrences as sentence-local character
+offsets, and the preparation summary reports their coverage. Re-run data
+preparation once to add these offsets to existing JSONL files. Dataset settings
+are in `configs/data/hotpotqa_distractor.yaml`.
 
 To inspect the prepared data, run:
 
 ```bash
 python src/audit_hotpotqa.py
 ```
+
+To check whether source answer occurrences align to tokenizer offsets, without
+loading the reader model or starting training, run:
+
+```bash
+python src/train.py --audit-span-alignment
+```
+
+The audit reports alignment coverage, miss reasons, and sample example IDs.
+Training runs save the validation diagnostics to `span_alignment_audit.json`
+in the run directory.
 
 ## Model and training
 
@@ -64,10 +78,8 @@ or CPU with `--device auto` (default), or select one explicitly with
 `--device xla`, `--device cuda`, or `--device cpu`. The configs use a conservative
 batch size because one question may require several 512-token windows.
 
-The graph builder supports `current` and `legacy` edge construction. Use
-`--graph-mode legacy` for the latter; its outputs are saved in separate
-`_legacy` directories. Compare graph structure and support-pair reachability
-with `python src/analyze_graphs.py --split validation`.
+Inspect graph structure and support-pair reachability with
+`python src/analyze_graphs.py --split validation`.
 
 ### Support-only baseline
 

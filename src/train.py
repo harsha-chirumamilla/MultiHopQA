@@ -1,19 +1,19 @@
-"""Train a full-context BERT reader or its graph-enhanced counterpart."""
-
 import argparse
 import importlib.util
+import json
 import os
 from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
+from torch_xla import torch_xla
 from transformers import AutoModel, AutoTokenizer
 
 from multihopqa.data.dataset import HotpotJsonlDataset
 from multihopqa.data.reader_collator import HotpotQAReaderCollator
-from multihopqa.graph.builder import GRAPH_MODES
 from multihopqa.models.reader_qa import HotpotQAReader
+from multihopqa.training.reader_trainer import audit_reader_span_alignment
 from multihopqa.training.reader_trainer import train_reader
 from multihopqa.utils.config import check_data_config
 from multihopqa.utils.config import load_config
@@ -51,26 +51,16 @@ def resolve_device(requested_device):
 
 
 def build_model_and_tokenizer(model_config, device, is_master=True):
-    """Load the tokenizer and fine-tuned encoder, then place the reader."""
     model_name = model_config["model_name"]
     if is_master:
         print(f"Loading tokenizer and text encoder: {model_name}")
     tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
     encoder = AutoModel.from_pretrained(model_name)
-    if device.type == "cuda" and model_config.get("gradient_checkpointing", False):
-        encoder.gradient_checkpointing_enable(
-            gradient_checkpointing_kwargs={"use_reentrant": False}
-        )
-        if is_master:
-            print(
-                "Enabled encoder gradient checkpointing to reduce CUDA memory use "
-                "(with some extra compute per training step)."
-            )
     model = HotpotQAReader(
         encoder=encoder,
         use_graph=model_config["use_graph"],
-        graph_hidden_size=model_config["graph_hidden_size"],
-        attention_heads=model_config["attention_heads"],
+        graph_hidden_size=model_config.get("graph_hidden_size", 128),
+        attention_heads=model_config.get("attention_heads", 4),
         dropout=model_config["dropout"],
         answer_support_bias=model_config["answer_support_bias"],
     ).to(device)
@@ -78,7 +68,6 @@ def build_model_and_tokenizer(model_config, device, is_master=True):
 
 
 def validate_prepared_data(data_config):
-    """Return the prepared data paths after checking splits and files."""
     check_data_config(data_config)
     if (
         "train" not in data_config["splits"]
@@ -102,31 +91,32 @@ def build_data_loaders(
     validation_file,
     tokenizer,
     model_config,
-    graph_mode,
     batch_size,
     train_sampler=None,
+    include_training=True,
     include_validation=True,
     device_type="cpu",
 ):
-    """Build full-context window loaders with sentence-level evidence labels."""
     collator = HotpotQAReaderCollator(
         tokenizer,
         max_sequence_length=model_config["max_sequence_length"],
         stride=model_config["window_stride"],
-        graph_mode=graph_mode,
         static_shapes=device_type == "xla",
         static_node_count=model_config.get("static_node_count", 256),
     )
-    train_dataset = HotpotJsonlDataset(train_file)
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=train_sampler is None,
-        sampler=train_sampler,
-        collate_fn=collator,
-        num_workers=0,
-        pin_memory=device_type == "cuda",
-    )
+    train_dataset = None
+    train_loader = None
+    if include_training:
+        train_dataset = HotpotJsonlDataset(train_file)
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            shuffle=train_sampler is None,
+            sampler=train_sampler,
+            collate_fn=collator,
+            num_workers=0,
+            pin_memory=device_type == "cuda",
+        )
 
     validation_loader = None
     validation_dataset = None
@@ -140,15 +130,12 @@ def build_data_loaders(
             num_workers=0,
             pin_memory=device_type == "cuda",
         )
-    return train_loader, validation_loader, len(train_dataset), validation_dataset
-
-
-def apply_graph_mode(model_config, graph_mode):
-    model_config["graph_mode"] = graph_mode
-    if graph_mode == "legacy":
-        model_config["checkpoint_dir"] = f"{model_config['checkpoint_dir']}_legacy"
-        model_config["run_dir"] = f"{model_config['run_dir']}_legacy"
-    return model_config
+    return (
+        train_loader,
+        validation_loader,
+        len(train_dataset) if train_dataset is not None else 0,
+        validation_dataset,
+    )
 
 
 def run_single_device(
@@ -158,7 +145,6 @@ def run_single_device(
     validation_file,
     device_name,
 ):
-    """Run the existing CPU/CUDA training path."""
     device = torch.device("cuda" if device_name == "cuda" else "cpu")
     gpu_count = torch.cuda.device_count() if device_name == "cuda" else 0
     if gpu_count > 1:
@@ -181,7 +167,6 @@ def run_single_device(
         validation_file,
         tokenizer,
         model_config,
-        arguments.graph_mode,
         model_config["batch_size"],
         device_type=device_name,
     )
@@ -205,7 +190,7 @@ def xla_worker(index, arguments, model_config, train_file, validation_file):
             "The Kaggle push runtime may not have assigned a TPU accelerator."
         )
 
-    device = xm.xla_device()
+    device = torch_xla.device()
     rank = index
     world_size = xr.world_size()
     is_master = rank == 0
@@ -245,7 +230,6 @@ def xla_worker(index, arguments, model_config, train_file, validation_file):
         tokenizer,
         max_sequence_length=model_config["max_sequence_length"],
         stride=model_config["window_stride"],
-        graph_mode=arguments.graph_mode,
         static_shapes=True,
         static_node_count=model_config.get("static_node_count", 256),
     )
@@ -301,12 +285,6 @@ def parse_args():
         help="Reader config path; choose bert_reader.yaml or gat_reader.yaml.",
     )
     parser.add_argument(
-        "--graph-mode",
-        choices=GRAPH_MODES,
-        default="current",
-        help="Graph construction to train with; use legacy for the original graph.",
-    )
-    parser.add_argument(
         "--device",
         choices=("auto", "cpu", "cuda", "xla"),
         default="auto",
@@ -321,25 +299,48 @@ def parse_args():
             "split across visible GPUs; on TPU it is the global batch size."
         ),
     )
+    parser.add_argument(
+        "--audit-span-alignment",
+        action="store_true",
+        help=(
+            "Audit validation span labels through the tokenizer and exit without "
+            "loading the reader model or training."
+        ),
+    )
     return parser.parse_args()
 
 
 def main():
     arguments = parse_args()
     data_config = load_config(arguments.data_config)
-    model_config = apply_graph_mode(
-        load_config(arguments.model_config),
-        arguments.graph_mode,
-    )
+    model_config = load_config(arguments.model_config)
     if arguments.batch_size is not None:
         if arguments.batch_size < 1:
             raise ValueError("--batch-size must be a positive integer.")
         model_config["batch_size"] = arguments.batch_size
     print(
-        f"Training {'GAT-enhanced reader' if model_config['use_graph'] else 'BERT reader baseline'} "
-        f"with graph mode: {arguments.graph_mode}"
+        "Training "
+        f"{'GAT-enhanced reader' if model_config['use_graph'] else 'BERT reader baseline'}"
     )
     train_file, validation_file = validate_prepared_data(data_config)
+    if arguments.audit_span_alignment:
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_config["model_name"], use_fast=True
+        )
+        _, validation_loader, _, _ = build_data_loaders(
+            train_file,
+            validation_file,
+            tokenizer,
+            model_config,
+            model_config["batch_size"],
+            include_training=False,
+            device_type="cpu",
+        )
+        audit = audit_reader_span_alignment(validation_loader)
+        audit["file"] = str(validation_file)
+        print(json.dumps(audit, indent=2, ensure_ascii=False))
+        return
+
     device_name = resolve_device(arguments.device)
 
     if device_name == "xla":

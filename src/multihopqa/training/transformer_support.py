@@ -1,5 +1,3 @@
-"""Training and support-fact evaluation for the transformer-only baseline."""
-
 import json
 from pathlib import Path
 
@@ -105,7 +103,6 @@ def train_transformer_support_model(
     rank=0,
     train_sampler=None,
 ):
-    """Train the BERT-only model and save its best support-fact checkpoint."""
     checkpoint_dir = Path(config["checkpoint_dir"])
     run_dir = Path(config["run_dir"])
     is_master = rank == 0

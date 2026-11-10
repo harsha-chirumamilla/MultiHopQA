@@ -4,7 +4,6 @@ import argparse
 import json
 from pathlib import Path
 
-from multihopqa.graph.builder import GRAPH_MODES
 from multihopqa.graph.builder import build_adjacency
 from multihopqa.graph.diagnostics import graph_diagnostics
 from multihopqa.utils.config import check_data_config
@@ -19,17 +18,13 @@ MEAN_FIELDS = (
 )
 
 
-def analyze_split(file_path, graph_modes, limit=None):
-    """Aggregate graph diagnostics for each requested construction mode."""
+def analyze_split(file_path, limit=None):
     totals = {
-        graph_mode: {
-            "examples": 0,
-            "support_pair_count": 0,
-            "support_pairs_within_1_hop": 0,
-            "support_pairs_within_2_hops": 0,
-            **{field: 0.0 for field in MEAN_FIELDS},
-        }
-        for graph_mode in graph_modes
+        "examples": 0,
+        "support_pair_count": 0,
+        "support_pairs_within_1_hop": 0,
+        "support_pairs_within_2_hops": 0,
+        **{field: 0.0 for field in MEAN_FIELDS},
     }
     examples_seen = 0
 
@@ -46,46 +41,37 @@ def analyze_split(file_path, graph_modes, limit=None):
                 if node["is_supporting_fact"]
             ]
 
-            for graph_mode in graph_modes:
-                graph = build_adjacency(nodes, graph_mode=graph_mode)
-                result = graph_diagnostics(graph, support_nodes)
-                record = totals[graph_mode]
-                record["examples"] += 1
-                for field in MEAN_FIELDS:
-                    record[field] += result[field]
-                for field in (
-                    "support_pair_count",
-                    "support_pairs_within_1_hop",
-                    "support_pairs_within_2_hops",
-                ):
-                    record[field] += result[field]
+            result = graph_diagnostics(build_adjacency(nodes), support_nodes)
+            totals["examples"] += 1
+            for field in MEAN_FIELDS:
+                totals[field] += result[field]
+            for field in (
+                "support_pair_count",
+                "support_pairs_within_1_hop",
+                "support_pairs_within_2_hops",
+            ):
+                totals[field] += result[field]
             examples_seen += 1
 
-    results = {}
-    for graph_mode, record in totals.items():
-        example_count = record["examples"]
-        if not example_count:
-            raise ValueError(f"No examples were read from {file_path}.")
+    example_count = totals["examples"]
+    if not example_count:
+        raise ValueError(f"No examples were read from {file_path}.")
 
-        summary = {
-            "examples": example_count,
-            "mean_edge_density": record["edge_density"] / example_count,
-            "mean_degree": record["mean_degree"] / example_count,
-            "mean_max_degree": record["max_degree"] / example_count,
-            "mean_connected_components": (
-                record["connected_components"] / example_count
-            ),
-        }
-        pair_count = record["support_pair_count"]
-        summary["support_pair_count"] = pair_count
-        summary["support_pair_coverage_1_hop"] = (
-            record["support_pairs_within_1_hop"] / pair_count if pair_count else 0.0
-        )
-        summary["support_pair_coverage_2_hops"] = (
-            record["support_pairs_within_2_hops"] / pair_count if pair_count else 0.0
-        )
-        results[graph_mode] = summary
-    return results
+    pair_count = totals["support_pair_count"]
+    return {
+        "examples": example_count,
+        "mean_edge_density": totals["edge_density"] / example_count,
+        "mean_degree": totals["mean_degree"] / example_count,
+        "mean_max_degree": totals["max_degree"] / example_count,
+        "mean_connected_components": totals["connected_components"] / example_count,
+        "support_pair_count": pair_count,
+        "support_pair_coverage_1_hop": (
+            totals["support_pairs_within_1_hop"] / pair_count if pair_count else 0.0
+        ),
+        "support_pair_coverage_2_hops": (
+            totals["support_pairs_within_2_hops"] / pair_count if pair_count else 0.0
+        ),
+    }
 
 
 def main():
@@ -105,13 +91,6 @@ def main():
         type=int,
         help="Optional maximum number of examples to inspect.",
     )
-    parser.add_argument(
-        "--graph-modes",
-        nargs="+",
-        choices=GRAPH_MODES,
-        default=list(GRAPH_MODES),
-        help="Graph modes to compare.",
-    )
     arguments = parser.parse_args()
     if arguments.limit is not None and arguments.limit < 1:
         parser.error("--limit must be greater than zero.")
@@ -122,7 +101,7 @@ def main():
     if not split_path.exists():
         raise FileNotFoundError(f"Prepared split not found: {split_path}")
 
-    result = analyze_split(split_path, arguments.graph_modes, arguments.limit)
+    result = analyze_split(split_path, arguments.limit)
     print(json.dumps(result, indent=2, sort_keys=True))
 
 

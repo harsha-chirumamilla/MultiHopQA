@@ -1,13 +1,9 @@
-"""A small dense-graph multi-head attention layer."""
-
 import torch
 from torch import nn
 from torch.nn import functional as f
 
 
 class GraphAttentionLayer(nn.Module):
-    """Update each sentence using attention over its connected sentences."""
-
     def __init__(self, input_size, output_size, head_count, dropout):
         super().__init__()
 

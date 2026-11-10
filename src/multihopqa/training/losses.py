@@ -1,10 +1,7 @@
-"""Losses for answer type, extractive spans, and sentence support labels."""
-
 from torch.nn import functional as F
 
 
 def calculate_qa_loss(outputs, batch, support_loss_weight, span_loss_weight):
-    """Combine the three training objectives for one batch."""
     answer_type_loss = F.cross_entropy(
         outputs["answer_type_logits"],
         batch["answer_type_labels"],

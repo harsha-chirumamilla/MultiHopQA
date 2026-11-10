@@ -1,6 +1,5 @@
-"""Joint answer and evidence training for the controlled HotpotQA readers."""
-
 import json
+from collections import Counter
 from pathlib import Path
 
 import torch
@@ -116,6 +115,55 @@ def _select_support_indices(logits, node_mask, top_k):
     return logits.masked_fill(~node_mask, -10000.0).topk(count).indices.tolist()
 
 
+def audit_reader_span_alignment(data_loader, sample_limit=50):
+    examples = 0
+    span_examples = 0
+    span_aligned = 0
+    miss_reasons = Counter()
+    miss_examples = []
+
+    for batch in tqdm(data_loader, desc="Audit span alignment"):
+        examples += len(batch["example_ids"])
+        for index, example_id in enumerate(batch["example_ids"]):
+            if int(batch["answer_type_labels"][index].item()) != 2:
+                continue
+            span_examples += 1
+            if bool(batch["span_available"][index].item()):
+                span_aligned += 1
+                continue
+
+            reason = batch["span_alignment_reasons"][index]
+            miss_reasons[reason] += 1
+            if len(miss_examples) < sample_limit:
+                miss_examples.append(
+                    {
+                        "id": example_id,
+                        "answer": batch["gold_answers"][index],
+                        "reason": reason,
+                        "source_candidate_count": (
+                            batch["span_alignment_candidate_counts"][index]
+                        ),
+                        "source_candidate_nodes": (
+                            batch["span_alignment_candidate_nodes"][index]
+                        ),
+                        "source_candidate_offsets": (
+                            batch["span_alignment_candidate_offsets"][index]
+                        ),
+                    }
+                )
+
+    misses = span_examples - span_aligned
+    return {
+        "examples": examples,
+        "span_examples": span_examples,
+        "span_aligned": span_aligned,
+        "span_alignment_misses": misses,
+        "span_alignment_coverage": span_aligned / span_examples if span_examples else 0.0,
+        "miss_reasons": dict(miss_reasons),
+        "miss_examples": miss_examples,
+    }
+
+
 def evaluate_reader(model, data_loader, device, tokenizer, config):
     model.eval()
     names = ("answer_em", "answer_f1", "support_em", "support_f1", "joint_em", "joint_f1")
@@ -123,6 +171,9 @@ def evaluate_reader(model, data_loader, device, tokenizer, config):
     predictions = []
     seen = 0
     span_misses = 0
+    span_examples = 0
+    span_miss_reasons = Counter()
+    span_miss_examples = []
 
     with torch.no_grad():
         for batch in tqdm(data_loader, desc="Validate"):
@@ -136,10 +187,34 @@ def evaluate_reader(model, data_loader, device, tokenizer, config):
                 }
 
             predicted_types = outputs["answer_type_logits"].argmax(dim=-1)
+            span_examples += int((batch["answer_type_labels"] == 2).sum().item())
             span_misses += int(
                 ((batch["answer_type_labels"] == 2) & ~batch["span_available"]).sum().item()
             )
             for example_index, example_id in enumerate(batch["example_ids"]):
+                if (
+                    int(batch["answer_type_labels"][example_index].item()) == 2
+                    and not bool(batch["span_available"][example_index].item())
+                ):
+                    reason = batch["span_alignment_reasons"][example_index]
+                    span_miss_reasons[reason] += 1
+                    if len(span_miss_examples) < 50:
+                        span_miss_examples.append(
+                            {
+                                "id": example_id,
+                                "answer": batch["gold_answers"][example_index],
+                                "reason": reason,
+                                "source_candidate_count": (
+                                    batch["span_alignment_candidate_counts"][example_index]
+                                ),
+                                "source_candidate_nodes": (
+                                    batch["span_alignment_candidate_nodes"][example_index]
+                                ),
+                                "source_candidate_offsets": (
+                                    batch["span_alignment_candidate_offsets"][example_index]
+                                ),
+                            }
+                        )
                 metadata = batch["node_metadata"][example_index]
                 node_count = len(metadata)
                 support_logits = outputs["support_logits"][example_index, :node_count]
@@ -190,6 +265,12 @@ def evaluate_reader(model, data_loader, device, tokenizer, config):
     metrics = {name: value / seen for name, value in totals.items()}
     metrics["examples"] = seen
     metrics["span_alignment_misses"] = span_misses
+    metrics["span_examples"] = span_examples
+    metrics["span_alignment_coverage"] = (
+        (span_examples - span_misses) / span_examples if span_examples else 0.0
+    )
+    metrics["span_alignment_miss_reasons"] = dict(span_miss_reasons)
+    metrics["span_alignment_miss_examples"] = span_miss_examples
     return metrics, predictions
 
 
@@ -265,12 +346,51 @@ def train_reader(model, train_loader, validation_loader, device, tokenizer, conf
             with (run_dir / "training_history.json").open("w", encoding="utf-8") as file:
                 json.dump(history, file, indent=2, ensure_ascii=False)
                 file.write("\n")
+            with (run_dir / "span_alignment_audit.json").open(
+                "w", encoding="utf-8"
+            ) as file:
+                json.dump(
+                    {
+                        "epoch": epoch,
+                        "split": "validation",
+                        "span_examples": validation_metrics["span_examples"],
+                        "aligned_examples": (
+                            validation_metrics["span_examples"]
+                            - validation_metrics["span_alignment_misses"]
+                        ),
+                        "span_alignment_misses": validation_metrics[
+                            "span_alignment_misses"
+                        ],
+                        "span_alignment_coverage": validation_metrics[
+                            "span_alignment_coverage"
+                        ],
+                        "miss_reasons": validation_metrics[
+                            "span_alignment_miss_reasons"
+                        ],
+                        "miss_examples": validation_metrics[
+                            "span_alignment_miss_examples"
+                        ],
+                    },
+                    file,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                file.write("\n")
+            miss_reason_summary = ", ".join(
+                f"{reason}={count}"
+                for reason, count in sorted(
+                    validation_metrics["span_alignment_miss_reasons"].items()
+                )
+            ) or "none"
             print(
                 f"Epoch {epoch}: answer EM={validation_metrics['answer_em']:.4f}, "
                 f"answer F1={validation_metrics['answer_f1']:.4f}, "
                 f"support F1={validation_metrics['support_f1']:.4f}, "
                 f"joint F1={validation_metrics['joint_f1']:.4f}; "
-                f"unmatched span labels={validation_metrics['span_alignment_misses']}"
+                f"unmatched span labels={validation_metrics['span_alignment_misses']}/"
+                f"{validation_metrics['span_examples']} "
+                f"({1.0 - validation_metrics['span_alignment_coverage']:.1%}); "
+                f"reasons: {miss_reason_summary}"
             )
 
             if validation_metrics["joint_f1"] > best_joint_f1:

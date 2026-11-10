@@ -6,7 +6,6 @@ from collections import Counter
 
 
 def normalize_answer(answer):
-    """Apply the usual lowercase, punctuation, article, and whitespace rules."""
     answer = answer.casefold()
     answer = "".join(character for character in answer if character not in string.punctuation)
     answer = re.sub(r"\b(a|an|the)\b", " ", answer)
@@ -14,7 +13,6 @@ def normalize_answer(answer):
 
 
 def answer_scores(prediction, gold_answer):
-    """Return exact match, precision, recall, and token F1 for one answer."""
     normalized_prediction = normalize_answer(prediction)
     normalized_gold = normalize_answer(gold_answer)
     prediction_tokens = normalized_prediction.split()

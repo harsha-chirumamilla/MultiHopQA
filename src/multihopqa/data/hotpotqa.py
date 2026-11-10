@@ -1,5 +1,3 @@
-"""Download HotpotQA from Hugging Face and save graph-ready JSONL files."""
-
 import json
 from collections import Counter
 from pathlib import Path
@@ -11,7 +9,6 @@ from multihopqa.data.schema import normalize_example
 
 
 def prepare_hotpotqa(config):
-    """Prepare every configured split and write a short preparation summary."""
     cache_dir = Path(config["cache_dir"])
     output_dir = Path(config["output_dir"])
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -47,12 +44,17 @@ def prepare_hotpotqa(config):
 
 
 def write_split(dataset, split_name, output_path):
-    """Normalize and write one split, one JSON object per line."""
     answer_kinds = Counter()
     question_types = Counter()
     examples = 0
     sentence_count = 0
     supporting_sentence_count = 0
+    span_answer_examples = 0
+    span_answers_with_source_occurrence = 0
+    span_answers_with_support_occurrence = 0
+    span_answers_only_in_non_support_sentences = 0
+    answer_span_candidate_count = 0
+    span_answers_with_multiple_candidates = 0
     unmatched_supporting_fact_count = 0
     examples_with_unmatched_supporting_facts = 0
     unmatched_examples = []
@@ -77,6 +79,22 @@ def write_split(dataset, split_name, output_path):
                         {"id": example["id"], "facts": unmatched_facts}
                     )
             answer_kinds[example["answer_kind"]] += 1
+            if example["answer_kind"] == "span":
+                candidate_count = len(example["answer_span_candidates"])
+                span_answer_examples += 1
+                answer_span_candidate_count += candidate_count
+                if candidate_count:
+                    span_answers_with_source_occurrence += 1
+                    has_support_occurrence = any(
+                        candidate["is_supporting_fact"]
+                        for candidate in example["answer_span_candidates"]
+                    )
+                    if has_support_occurrence:
+                        span_answers_with_support_occurrence += 1
+                    else:
+                        span_answers_only_in_non_support_sentences += 1
+                if candidate_count > 1:
+                    span_answers_with_multiple_candidates += 1
             question_types[str(example["question_type"])] += 1
 
     temporary_path.replace(output_path)
@@ -85,6 +103,19 @@ def write_split(dataset, split_name, output_path):
         "examples": examples,
         "sentences": sentence_count,
         "supporting_sentences": supporting_sentence_count,
+        "span_answer_examples": span_answer_examples,
+        "span_answers_with_source_occurrence": span_answers_with_source_occurrence,
+        "span_answers_with_support_occurrence": span_answers_with_support_occurrence,
+        "span_answers_only_in_non_support_sentences": (
+            span_answers_only_in_non_support_sentences
+        ),
+        "span_answer_source_coverage": (
+            span_answers_with_source_occurrence / span_answer_examples
+            if span_answer_examples
+            else 0.0
+        ),
+        "answer_span_candidates": answer_span_candidate_count,
+        "span_answers_with_multiple_candidates": span_answers_with_multiple_candidates,
         "unmatched_supporting_facts": unmatched_supporting_fact_count,
         "examples_with_unmatched_supporting_facts": examples_with_unmatched_supporting_facts,
         "unmatched_examples_sample": unmatched_examples,

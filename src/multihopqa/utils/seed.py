@@ -1,5 +1,3 @@
-"""Set random seeds for a repeatable experiment."""
-
 import random
 
 import torch

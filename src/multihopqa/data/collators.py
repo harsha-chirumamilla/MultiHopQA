@@ -1,5 +1,3 @@
-"""Turn a batch of questions into padded text and graph tensors."""
-
 import torch
 
 from multihopqa.graph.builder import build_adjacency
@@ -9,7 +7,6 @@ ANSWER_TYPES = {"yes": 0, "no": 1, "span": 2}
 
 
 def find_answer_tokens(answer, sentence, offsets, token_type_ids):
-    """Find the answer's first token span inside one sentence, if it is present."""
     answer_text = answer.strip().casefold()
     if not answer_text:
         return None
@@ -38,19 +35,15 @@ def find_answer_tokens(answer, sentence, offsets, token_type_ids):
 
 
 class GraphQADataCollator:
-    """Tokenize sentence nodes and pad their separate question graphs."""
-
     def __init__(
         self,
         tokenizer,
         max_sequence_length,
-        graph_mode="current",
         static_shapes=False,
         node_padding_multiple=8,
     ):
         self.tokenizer = tokenizer
         self.max_sequence_length = max_sequence_length
-        self.graph_mode = graph_mode
         self.static_shapes = static_shapes
         self.node_padding_multiple = node_padding_multiple
         if node_padding_multiple < 1:
@@ -68,7 +61,7 @@ class GraphQADataCollator:
             if not nodes:
                 raise ValueError(f"Example {example['id']} has no sentence nodes.")
 
-            graph_adjacencies.append(build_adjacency(nodes, self.graph_mode))
+            graph_adjacencies.append(build_adjacency(nodes))
             node_counts.append(len(nodes))
 
             for node_index, node in enumerate(nodes):

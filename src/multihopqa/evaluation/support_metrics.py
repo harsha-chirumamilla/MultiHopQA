@@ -1,8 +1,4 @@
-"""Supporting-fact exact-match, precision, recall, and F1."""
-
-
 def support_scores(predicted_facts, gold_facts):
-    """Compare sets of (article title, sentence index) pairs."""
     predicted = {
         (fact["title"], int(fact["sentence_index"]))
         for fact in predicted_facts

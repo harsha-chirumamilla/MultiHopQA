@@ -1,6 +1,3 @@
-"""Helpers that keep HotpotQA support labels aligned with its sentences."""
-
-
 def read_context(context):
     """Return context as [(title, [sentence, ...]), ...].
 
@@ -35,7 +32,6 @@ def read_context(context):
 
 
 def read_supporting_facts(supporting_facts):
-    """Return supporting facts as [(title, zero_based_sentence_index), ...]."""
     if isinstance(supporting_facts, dict):
         titles = supporting_facts.get("title")
         sentence_ids = supporting_facts.get("sent_id")
@@ -96,3 +92,53 @@ def make_sentence_nodes(paragraphs, supporting_facts):
             unmatched_records.append(fact)
 
     return sentence_nodes, support_records, unmatched_records
+
+
+def casefold_span_offsets(text, answer):
+    """Return case-insensitive answer spans as offsets into the original text.
+
+    Case folding can expand a source character (for example, ``ß`` becomes
+    ``ss``). Keep an index map so the returned offsets still address the
+    unmodified sentence stored in the JSONL file.
+    """
+    text = str(text)
+    folded_answer = str(answer).strip().casefold()
+    if not folded_answer:
+        return []
+
+    folded_parts = []
+    source_starts = []
+    source_ends = []
+    for source_index, character in enumerate(text):
+        folded_character = character.casefold()
+        folded_parts.append(folded_character)
+        source_starts.extend([source_index] * len(folded_character))
+        source_ends.extend([source_index + 1] * len(folded_character))
+
+    folded_text = "".join(folded_parts)
+    spans = []
+    search_start = 0
+    while True:
+        folded_start = folded_text.find(folded_answer, search_start)
+        if folded_start < 0:
+            break
+        folded_end = folded_start + len(folded_answer)
+        spans.append((source_starts[folded_start], source_ends[folded_end - 1]))
+        search_start = folded_start + 1
+    return spans
+
+
+def make_answer_span_candidates(sentence_nodes, answer):
+    candidates = []
+    for node in sentence_nodes:
+        for char_start, char_end in casefold_span_offsets(node["text"], answer):
+            candidates.append(
+                {
+                    "node_index": node["node_index"],
+                    "sentence_index": node["sentence_index"],
+                    "char_start": char_start,
+                    "char_end": char_end,
+                    "is_supporting_fact": node["is_supporting_fact"],
+                }
+            )
+    return candidates

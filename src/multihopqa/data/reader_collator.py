@@ -1,7 +1,6 @@
-"""Build full-context, overlapping BERT windows and align QA labels."""
-
 import torch
 
+from multihopqa.data.alignment import casefold_span_offsets
 from multihopqa.graph.builder import build_adjacency
 
 
@@ -9,19 +8,13 @@ ANSWER_TYPES = {"yes": 0, "no": 1, "span": 2}
 
 
 class HotpotQAReaderCollator:
-    """Tokenize each question with all titled evidence, using overlapping windows.
-
-    Windows cover the whole supplied context, so long examples are not silently
-    cut off at BERT's sequence limit. Sentence IDs remain global across windows
-    and let the reader aggregate evidence and score supporting facts.
-    """
+    """Build overlapping context windows and align answer and evidence labels."""
 
     def __init__(
         self,
         tokenizer,
         max_sequence_length=512,
         stride=128,
-        graph_mode="current",
         static_shapes=False,
         static_node_count=256,
         window_padding_multiple=4,
@@ -42,7 +35,6 @@ class HotpotQAReaderCollator:
         self.tokenizer = tokenizer
         self.max_sequence_length = max_sequence_length
         self.stride = stride
-        self.graph_mode = graph_mode
         self.static_shapes = static_shapes
         self.static_node_count = static_node_count
         self.window_padding_multiple = window_padding_multiple
@@ -52,6 +44,7 @@ class HotpotQAReaderCollator:
         contexts = []
         sentence_ranges = []
         answer_ranges = []
+        answer_candidate_nodes = []
         metadata = []
         labels = []
         adjacencies = []
@@ -64,7 +57,9 @@ class HotpotQAReaderCollator:
             parts = []
             ranges = []
             answers = []
+            candidate_nodes = []
             char_position = 0
+            sentence_context_starts = []
             for node_index, node in enumerate(nodes):
                 if node_index:
                     separator = " [SEP] "
@@ -74,28 +69,65 @@ class HotpotQAReaderCollator:
                 parts.append(title_prefix)
                 char_position += len(title_prefix)
                 text_start = char_position
+                sentence_context_starts.append(text_start)
                 sentence = str(node["text"])
                 parts.append(sentence)
                 text_end = text_start + len(sentence)
                 ranges.append((text_start, text_end))
                 char_position = text_end
 
-                answer = str(example["answer"]).strip()
-                answer_start = sentence.casefold().find(answer.casefold())
-                if answer_start >= 0:
-                    answers.append(
-                        (
-                            node_index,
-                            text_start + answer_start,
-                            text_start + answer_start + len(answer),
-                            bool(node["is_supporting_fact"]),
-                        )
+            stored_candidates = example.get("answer_span_candidates")
+            if stored_candidates is None:
+                stored_candidates = []
+                if example["answer_kind"] == "span":
+                    for node_index, node in enumerate(nodes):
+                        for char_start, char_end in casefold_span_offsets(
+                            node["text"], example["answer"]
+                        ):
+                            stored_candidates.append(
+                                {
+                                    "node_index": node_index,
+                                    "char_start": char_start,
+                                    "char_end": char_end,
+                                    "is_supporting_fact": node["is_supporting_fact"],
+                                }
+                            )
+
+            for candidate in stored_candidates:
+                node_index = int(candidate["node_index"])
+                if not 0 <= node_index < len(nodes):
+                    raise ValueError(
+                        f"Example {example['id']} has an answer span with an invalid node index."
                     )
+                sentence = str(nodes[node_index]["text"])
+                char_start = int(candidate["char_start"])
+                char_end = int(candidate["char_end"])
+                if not 0 <= char_start < char_end <= len(sentence):
+                    raise ValueError(
+                        f"Example {example['id']} has an answer span outside its sentence."
+                    )
+                if (
+                    str(example["answer"]).strip().casefold()
+                    not in sentence[char_start:char_end].casefold()
+                ):
+                    raise ValueError(
+                        f"Example {example['id']} has answer offsets that do not match its label."
+                    )
+                answers.append(
+                    (
+                        node_index,
+                        sentence_context_starts[node_index] + char_start,
+                        sentence_context_starts[node_index] + char_end,
+                        bool(candidate.get("is_supporting_fact", nodes[node_index]["is_supporting_fact"])),
+                    )
+                )
+                candidate_nodes.append(node_index)
 
             questions.append(example["question"])
             contexts.append("".join(parts))
             sentence_ranges.append(ranges)
             answer_ranges.append(answers)
+            answer_candidate_nodes.append(sorted(set(candidate_nodes)))
             labels.append([float(node["is_supporting_fact"]) for node in nodes])
             metadata.append(
                 [
@@ -103,7 +135,7 @@ class HotpotQAReaderCollator:
                     for node in nodes
                 ]
             )
-            adjacencies.append(build_adjacency(nodes, self.graph_mode))
+            adjacencies.append(build_adjacency(nodes))
 
         encoded = self.tokenizer(
             questions,
@@ -154,6 +186,7 @@ class HotpotQAReaderCollator:
         span_start = torch.zeros(batch_size, dtype=torch.long, device=device)
         span_end = torch.zeros(batch_size, dtype=torch.long, device=device)
         span_available = torch.zeros(batch_size, dtype=torch.bool, device=device)
+        span_alignment_reasons = ["not_span"] * batch_size
         local_window_index = [0] * batch_size
         window_indices = [[] for _ in range(batch_size)]
 
@@ -196,6 +229,11 @@ class HotpotQAReaderCollator:
                 answer_type_labels[example_index] = ANSWER_TYPES[answer]
             else:
                 answer_type_labels[example_index] = ANSWER_TYPES["span"]
+                span_alignment_reasons[example_index] = (
+                    "token_offsets_do_not_cover_candidate"
+                    if answer_ranges[example_index]
+                    else "answer_absent_from_context"
+                )
                 ordered_answer_ranges = sorted(
                     answer_ranges[example_index],
                     key=lambda item: not item[3],
@@ -227,6 +265,7 @@ class HotpotQAReaderCollator:
                                 span_start[example_index] = start_index
                                 span_end[example_index] = end_index
                                 span_available[example_index] = True
+                                span_alignment_reasons[example_index] = "aligned"
                                 break
                     if span_available[example_index]:
                         break
@@ -246,6 +285,21 @@ class HotpotQAReaderCollator:
             "span_start": span_start,
             "span_end": span_end,
             "span_available": span_available,
+            "span_alignment_reasons": span_alignment_reasons,
+            "span_alignment_candidate_counts": [len(ranges) for ranges in answer_ranges],
+            "span_alignment_candidate_nodes": answer_candidate_nodes,
+            "span_alignment_candidate_offsets": [
+                [
+                    {
+                        "node_index": node_index,
+                        "context_char_start": char_start,
+                        "context_char_end": char_end,
+                        "is_supporting_fact": is_supporting_fact,
+                    }
+                    for node_index, char_start, char_end, is_supporting_fact in ranges
+                ]
+                for ranges in answer_ranges
+            ],
             "example_ids": [example["id"] for example in examples],
             "gold_answers": [example["answer"] for example in examples],
             "gold_supporting_facts": [example["supporting_facts"] for example in examples],

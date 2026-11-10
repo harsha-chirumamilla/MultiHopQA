@@ -1,12 +1,9 @@
-"""Small YAML configuration reader used by the entrypoints."""
-
 from pathlib import Path
 
 import yaml
 
 
 def load_config(config_path):
-    """Read a YAML file and check that it contains a mapping."""
     path = Path(config_path)
     with open(path, "r", encoding="utf-8") as config_file:
         config = yaml.safe_load(config_file)
@@ -18,7 +15,6 @@ def load_config(config_path):
 
 
 def check_data_config(config):
-    """Report missing settings early with a readable message."""
     required = [
         "dataset_id",
         "dataset_config",

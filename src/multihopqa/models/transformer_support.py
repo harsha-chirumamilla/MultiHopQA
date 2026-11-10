@@ -1,12 +1,8 @@
-"""BERT-only global-context model for HotpotQA support-fact prediction."""
-
 import torch
 from torch import nn
 
 
 class TransformerSupportModel(nn.Module):
-    """Encode the full question context once and score its sentence evidence."""
-
     def __init__(self, encoder, freeze_encoder=True, dropout=0.1):
         super().__init__()
         self.encoder = encoder

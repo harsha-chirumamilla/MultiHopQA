@@ -1,12 +1,10 @@
-"""Convert one raw Hugging Face row into the project's readable data shape."""
-
 from multihopqa.data.alignment import make_sentence_nodes
+from multihopqa.data.alignment import make_answer_span_candidates
 from multihopqa.data.alignment import read_context
 from multihopqa.data.alignment import read_supporting_facts
 
 
 def normalize_example(raw_example):
-    """Build one graph-ready example while retaining the source labels."""
     example_id = str(raw_example.get("id", ""))
     question = raw_example.get("question")
     answer = raw_example.get("answer")
@@ -27,14 +25,17 @@ def normalize_example(raw_example):
 
     if answer.strip().casefold() in {"yes", "no"}:
         answer_kind = "yes_no"
+        answer_span_candidates = []
     else:
         answer_kind = "span"
+        answer_span_candidates = make_answer_span_candidates(sentence_nodes, answer)
 
     return {
         "id": example_id,
         "question": question,
         "answer": answer,
         "answer_kind": answer_kind,
+        "answer_span_candidates": answer_span_candidates,
         "question_type": raw_example.get("type", "unknown"),
         "difficulty": raw_example.get("level", "unknown"),
         "sentences": sentence_nodes,

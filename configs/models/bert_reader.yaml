@@ -4,8 +4,6 @@ use_graph: false
 max_sequence_length: 512
 window_stride: 128
 static_node_count: 256
-graph_hidden_size: 128
-attention_heads: 4
 dropout: 0.1
 answer_support_bias: 1.0
 support_top_k: 2

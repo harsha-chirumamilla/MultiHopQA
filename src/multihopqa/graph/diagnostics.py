@@ -1,10 +1,7 @@
-"""Small graph-quality summaries used to compare graph construction modes."""
-
 from itertools import combinations
 
 
 def graph_diagnostics(adjacency, support_node_indices=()):
-    """Summarize topology and support-pair reachability for one graph."""
     node_count = len(adjacency)
     if any(len(row) != node_count for row in adjacency):
         raise ValueError("Adjacency must be a square matrix.")

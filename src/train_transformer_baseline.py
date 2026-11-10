@@ -42,7 +42,6 @@ def parse_args():
 
 
 def xla_worker(index, train_path, validation_path, model_config):
-    """Train one replica on a TPU core and validate on the master replica."""
     import torch_xla.core.xla_model as xm
     import torch_xla.distributed.parallel_loader as parallel_loader
     import torch_xla.runtime as xr
