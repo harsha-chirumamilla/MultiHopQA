@@ -93,7 +93,11 @@ The push utility packages the source and configs as a Kaggle script kernel,
 enables internet access for Hugging Face downloads, and starts a run. TPU v5e-8
 is the default accelerator; use `--gpu` to request a Kaggle NVIDIA T4 GPU, or
 `--cpu` for CPU execution. Kaggle API credentials must be configured for the
-Kaggle CLI.
+Kaggle CLI. Kaggle's `NvidiaTeslaT4` machine shape provides two T4 GPUs; the
+joint reader uses one distributed process per visible GPU and treats the
+configured batch size as the effective global batch size. Use
+`--microbatch-size` to lower each process's memory footprint; the trainer derives
+gradient accumulation from the global and microbatch sizes.
 
 ```bash
 python -m pip install kaggle
@@ -111,7 +115,7 @@ python scripts/push_to_kaggle.py \
 The default `--reader bert` runs the fine-tuned BERT reference model. Add
 `--transformer-baseline` to run the older support-only experiment.
 For example, push the BERT reader to a Kaggle GPU and override its configured
-batch size with 4:
+global batch size with 4:
 
 ```bash
 python scripts/push_to_kaggle.py \
@@ -119,6 +123,22 @@ python scripts/push_to_kaggle.py \
   --gpu \
   --batch-size 4
 ```
+
+To keep an effective global batch of 32 on two T4s while using a microbatch of
+4 per GPU, use:
+
+```bash
+python scripts/push_to_kaggle.py \
+  --kernel-id YOUR_KAGGLE_USERNAME/MultihopQA \
+  --reader gat \
+  --gpu \
+  --batch-size 32 \
+  --microbatch-size 4
+```
+
+The Kaggle log prints one device assignment per DDP rank and each rank's peak
+allocated GPU memory after its first optimizer step. Seeing successful first-step
+lines for ranks 0 and 1 confirms that both GPUs participated.
 
 The kernel prepares HotpotQA if the processed splits are missing. Training
 artifacts are written under

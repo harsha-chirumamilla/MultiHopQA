@@ -2,12 +2,15 @@ import argparse
 import importlib.util
 import json
 import os
+import socket
+from datetime import timedelta
 from pathlib import Path
 
 import torch
+import torch.distributed as distributed
+import torch.multiprocessing as multiprocessing
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
-from torch_xla import torch_xla
 from transformers import AutoModel, AutoTokenizer
 
 from multihopqa.data.dataset import HotpotJsonlDataset
@@ -56,6 +59,11 @@ def build_model_and_tokenizer(model_config, device, is_master=True):
         print(f"Loading tokenizer and text encoder: {model_name}")
     tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
     encoder = AutoModel.from_pretrained(model_name)
+    # This reader only consumes token-level states. Removing BERT's unused
+    # pooler lets DDP use its faster reducer path without unused-grad
+    # discovery on every backward pass.
+    if getattr(encoder, "pooler", None) is not None:
+        encoder.pooler = None
     model = HotpotQAReader(
         encoder=encoder,
         use_graph=model_config["use_graph"],
@@ -65,6 +73,31 @@ def build_model_and_tokenizer(model_config, device, is_master=True):
         answer_support_bias=model_config["answer_support_bias"],
     ).to(device)
     return model, tokenizer
+
+
+def resolve_batch_settings(model_config, world_size):
+    """Resolve per-process microbatches and accumulation for a global batch."""
+    global_batch_size = int(model_config["batch_size"])
+    microbatch_size = model_config.get("microbatch_size")
+    if microbatch_size is None:
+        if global_batch_size % world_size:
+            raise ValueError(
+                f"Global batch size {global_batch_size} must be divisible by "
+                f"the worker count {world_size}."
+            )
+        microbatch_size = global_batch_size // world_size
+    microbatch_size = int(microbatch_size)
+    if microbatch_size < 1:
+        raise ValueError("microbatch_size must be a positive integer.")
+
+    batch_per_accumulation = microbatch_size * world_size
+    if global_batch_size % batch_per_accumulation:
+        raise ValueError(
+            f"Global batch size {global_batch_size} must be divisible by "
+            f"microbatch_size {microbatch_size} times worker count {world_size}."
+        )
+    accumulation_steps = global_batch_size // batch_per_accumulation
+    return microbatch_size, accumulation_steps
 
 
 def validate_prepared_data(data_config):
@@ -148,7 +181,9 @@ def run_single_device(
     device = torch.device("cuda" if device_name == "cuda" else "cpu")
     gpu_count = torch.cuda.device_count() if device_name == "cuda" else 0
     if gpu_count > 1:
-        print(f"Using {gpu_count} GPUs with DataParallel.")
+        raise RuntimeError(
+            "run_single_device cannot handle multiple GPUs; use the DDP launcher."
+        )
     elif gpu_count == 1:
         print("Using one GPU.")
     else:
@@ -156,7 +191,8 @@ def run_single_device(
 
     set_seed(model_config["seed"])
     base_model, tokenizer = build_model_and_tokenizer(model_config, device)
-    model = torch.nn.DataParallel(base_model) if gpu_count > 1 else base_model
+    model = base_model
+    microbatch_size, accumulation_steps = resolve_batch_settings(model_config, 1)
     (
         train_loader,
         validation_loader,
@@ -167,18 +203,139 @@ def run_single_device(
         validation_file,
         tokenizer,
         model_config,
-        model_config["batch_size"],
+        microbatch_size,
         device_type=device_name,
     )
     print(
         f"Using complete splits: {train_count:,} train and "
         f"{len(validation_dataset):,} validation examples."
     )
-    train_reader(model, train_loader, validation_loader, device, tokenizer, model_config)
+    train_reader(
+        model,
+        train_loader,
+        validation_loader,
+        device,
+        tokenizer,
+        model_config,
+        gradient_accumulation_steps=accumulation_steps,
+    )
+
+
+def cuda_worker(
+    rank,
+    world_size,
+    init_method,
+    arguments,
+    model_config,
+    train_file,
+    validation_file,
+):
+    """Train one CUDA process per GPU with synchronized DDP updates."""
+    from torch.nn.parallel import DistributedDataParallel
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    distributed.init_process_group(
+        backend="nccl",
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+        device_id=device,
+    )
+    try:
+        control_group = distributed.new_group(
+            ranks=list(range(world_size)),
+            backend="gloo",
+            timeout=timedelta(minutes=45),
+        )
+        set_seed(model_config["seed"] + rank)
+        local_batch_size, accumulation_steps = resolve_batch_settings(
+            model_config, world_size
+        )
+        is_master = rank == 0
+
+        print(
+            f"DDP rank {rank}/{world_size} assigned cuda:{rank} "
+            f"({torch.cuda.get_device_name(rank)}), microbatch {local_batch_size}, "
+            f"accumulation {accumulation_steps}.",
+            flush=True,
+        )
+        if is_master:
+            print(
+                f"Using {world_size} CUDA processes with DDP; effective global "
+                f"batch size {model_config['batch_size']} = {local_batch_size} per "
+                f"GPU x {world_size} GPUs x {accumulation_steps} accumulation steps."
+            )
+            base_model, tokenizer = build_model_and_tokenizer(
+                model_config,
+                device,
+                is_master=True,
+            )
+        distributed.barrier()
+        if not is_master:
+            base_model, tokenizer = build_model_and_tokenizer(
+                model_config,
+                device,
+                is_master=False,
+            )
+
+        model = DistributedDataParallel(
+            base_model,
+            device_ids=[rank],
+            output_device=rank,
+            find_unused_parameters=False,
+            broadcast_buffers=False,
+        )
+        train_dataset = HotpotJsonlDataset(train_file)
+        train_sampler = DistributedSampler(
+            train_dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=True,
+            seed=model_config["seed"],
+            drop_last=False,
+        )
+        (
+            train_loader,
+            validation_loader,
+            train_count,
+            validation_dataset,
+        ) = build_data_loaders(
+            train_file,
+            validation_file,
+            tokenizer,
+            model_config,
+            local_batch_size,
+            train_sampler=train_sampler,
+            include_validation=is_master,
+            device_type="cuda",
+        )
+        if is_master:
+            print(
+                f"Using complete splits: {train_count:,} train and "
+                f"{len(validation_dataset):,} validation examples."
+            )
+
+        train_reader(
+            model,
+            train_loader,
+            validation_loader,
+            device,
+            tokenizer,
+            model_config,
+            rank=rank,
+            train_sampler=train_sampler,
+            distributed_training=True,
+            distributed_control_group=control_group,
+            gradient_accumulation_steps=accumulation_steps,
+        )
+    finally:
+        distributed.destroy_process_group()
 
 
 def xla_worker(index, arguments, model_config, train_file, validation_file):
     """Run one PyTorch/XLA worker on its assigned TPU process/device."""
+    from torch_xla import torch_xla
     import torch_xla.core.xla_model as xm
     import torch_xla.distributed.parallel_loader as parallel_loader
     import torch_xla.runtime as xr
@@ -195,21 +352,34 @@ def xla_worker(index, arguments, model_config, train_file, validation_file):
     world_size = xr.world_size()
     is_master = rank == 0
     if arguments.batch_size is None:
-        local_batch_size = model_config.get("per_device_batch_size", 1)
+        local_batch_size = arguments.microbatch_size or model_config.get(
+            "per_device_batch_size", 1
+        )
+        accumulation_steps = 1
     else:
-        if arguments.batch_size % world_size != 0:
+        local_batch_size = arguments.microbatch_size or (
+            arguments.batch_size // world_size
+        )
+        if arguments.batch_size % (local_batch_size * world_size) != 0:
             raise ValueError(
                 f"--batch-size ({arguments.batch_size}) must be divisible by "
-                f"the TPU worker count ({world_size})."
+                f"--microbatch-size ({local_batch_size}) times the TPU worker "
+                f"count ({world_size})."
             )
-        local_batch_size = arguments.batch_size // world_size
-    global_batch_size = local_batch_size * world_size
+        accumulation_steps = arguments.batch_size // (local_batch_size * world_size)
+    global_batch_size = local_batch_size * world_size * accumulation_steps
 
     set_seed(model_config["seed"])
+    print(
+        f"TPU XLA rank {rank}/{world_size} assigned {device}; microbatch "
+        f"{local_batch_size}, accumulation {accumulation_steps}.",
+        flush=True,
+    )
     if is_master:
         print(
             f"Using Kaggle TPU with {world_size} XLA workers; "
-            f"global batch size {global_batch_size} ({local_batch_size} per worker)."
+            f"effective global batch size {global_batch_size} ({local_batch_size} "
+            f"per worker x {accumulation_steps} accumulation steps)."
         )
 
     base_model, tokenizer = build_model_and_tokenizer(
@@ -269,6 +439,7 @@ def xla_worker(index, arguments, model_config, train_file, validation_file):
         xla_model=xm,
         rank=rank,
         train_sampler=train_sampler,
+        gradient_accumulation_steps=accumulation_steps,
     )
 
 
@@ -300,6 +471,21 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--microbatch-size",
+        type=int,
+        default=None,
+        help=(
+            "Per-process batch size. The remaining factor of --batch-size is "
+            "implemented as gradient accumulation."
+        ),
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=None,
+        help="Override the number of training epochs in the model config.",
+    )
+    parser.add_argument(
         "--audit-span-alignment",
         action="store_true",
         help=(
@@ -318,6 +504,14 @@ def main():
         if arguments.batch_size < 1:
             raise ValueError("--batch-size must be a positive integer.")
         model_config["batch_size"] = arguments.batch_size
+    if arguments.microbatch_size is not None:
+        if arguments.microbatch_size < 1:
+            raise ValueError("--microbatch-size must be a positive integer.")
+        model_config["microbatch_size"] = arguments.microbatch_size
+    if arguments.epochs is not None:
+        if arguments.epochs < 1:
+            raise ValueError("--epochs must be a positive integer.")
+        model_config["epochs"] = arguments.epochs
     print(
         "Training "
         f"{'GAT-enhanced reader' if model_config['use_graph'] else 'BERT reader baseline'}"
@@ -332,7 +526,7 @@ def main():
             validation_file,
             tokenizer,
             model_config,
-            model_config["batch_size"],
+            model_config.get("microbatch_size", model_config["batch_size"]),
             include_training=False,
             device_type="cpu",
         )
@@ -359,6 +553,33 @@ def main():
             start_method="spawn",
         )
         return
+
+    if device_name == "cuda":
+        world_size = torch.cuda.device_count()
+        if world_size > 1:
+            if model_config["batch_size"] % world_size != 0:
+                raise ValueError(
+                    f"Configured global batch size ({model_config['batch_size']}) "
+                    f"must be divisible by the visible GPU count ({world_size})."
+                )
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_socket:
+                port_socket.bind(("127.0.0.1", 0))
+                port = port_socket.getsockname()[1]
+            init_method = f"tcp://127.0.0.1:{port}"
+            multiprocessing.spawn(
+                cuda_worker,
+                args=(
+                    world_size,
+                    init_method,
+                    arguments,
+                    model_config,
+                    train_file,
+                    validation_file,
+                ),
+                nprocs=world_size,
+                join=True,
+            )
+            return
 
     run_single_device(
         arguments,

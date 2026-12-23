@@ -4,4 +4,3 @@ PyYAML
 tqdm
 torch
 transformers
-torch-xla

@@ -80,18 +80,33 @@ def _build_current_adjacency(sentence_nodes):
             if _contains_phrase(sentence_tokens, title_tokens):
                 _set_undirected_edge(adjacency, node_index, target_anchor)
 
-    entity_to_nodes = {}
+    entity_to_article_nodes = {}
     for node_index, node in enumerate(sentence_nodes):
+        article_key = _article_key(node, node_index)
         for entity in extract_entities(node.get("text", "")):
             normalized_entity = normalize_entity(entity)
             if normalized_entity:
-                entity_to_nodes.setdefault(normalized_entity, []).append(node_index)
+                entity_to_article_nodes.setdefault(normalized_entity, {}).setdefault(
+                    article_key, []
+                ).append(node_index)
 
-    for node_indexes in entity_to_nodes.values():
-        if len(node_indexes) < 2:
+    for article_nodes_by_entity in entity_to_article_nodes.values():
+        if len(article_nodes_by_entity) < 2:
             continue
-        representative = node_indexes[0]
-        for node_index in node_indexes[1:]:
+
+        # Entity overlap is useful as a cross-document bridge. Within one
+        # document the article hub already carries context, so collapse
+        # repeated mentions to one representative per article and connect
+        # those representatives with a sparse star.
+        representatives = [
+            min(
+                node_indexes,
+                key=lambda index: _sentence_order(sentence_nodes[index], index),
+            )
+            for node_indexes in article_nodes_by_entity.values()
+        ]
+        representative = representatives[0]
+        for node_index in representatives[1:]:
             _set_undirected_edge(adjacency, representative, node_index)
 
     return adjacency

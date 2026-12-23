@@ -1,8 +1,11 @@
 import json
+import time
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
+import torch.distributed as distributed
 from torch.nn import functional as F
 from tqdm import tqdm
 
@@ -280,8 +283,17 @@ def _average_metrics(values):
 
 
 def train_reader(model, train_loader, validation_loader, device, tokenizer, config,
-                 xla_model=None, rank=0, train_sampler=None):
+                 xla_model=None, rank=0, train_sampler=None,
+                 distributed_training=False, distributed_control_group=None,
+                 gradient_accumulation_steps=1):
     is_master = rank == 0
+    gradient_accumulation_steps = int(gradient_accumulation_steps)
+    if gradient_accumulation_steps < 1:
+        raise ValueError("gradient_accumulation_steps must be positive.")
+    if distributed_training and distributed_control_group is None:
+        raise ValueError(
+            "Distributed reader training needs a separate control process group."
+        )
     checkpoint_dir = Path(config["checkpoint_dir"])
     run_dir = Path(config["run_dir"])
     if is_master:
@@ -294,7 +306,14 @@ def train_reader(model, train_loader, validation_loader, device, tokenizer, conf
         lr=config["learning_rate"],
         weight_decay=config.get("weight_decay", 0.01),
     )
-    total_steps = max(1, len(train_loader) * int(config["epochs"]))
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    updates_per_epoch = max(
+        1,
+        (len(train_loader) + gradient_accumulation_steps - 1)
+        // gradient_accumulation_steps,
+    )
+    total_steps = max(1, updates_per_epoch * int(config["epochs"]))
     warmup_steps = int(total_steps * config.get("warmup_ratio", 0.1))
 
     def learning_rate_scale(step):
@@ -313,18 +332,103 @@ def train_reader(model, train_loader, validation_loader, device, tokenizer, conf
             train_sampler.set_epoch(epoch - 1)
         sums = {"total": 0.0, "answer_type": 0.0, "support": 0.0, "span": 0.0}
         batches = 0
-        for batch in tqdm(train_loader, desc=f"Train epoch {epoch}", disable=not is_master):
+        optimizer_steps = 0
+        optimizer.zero_grad(set_to_none=True)
+        total_microbatches = len(train_loader)
+        progress = tqdm(
+            range(total_microbatches),
+            desc=f"Train epoch {epoch}",
+            disable=not is_master,
+        )
+        train_iterator = iter(train_loader)
+        for batch_index in progress:
+            debug_first_steps = distributed_training and batch_index < 2
+            if debug_first_steps:
+                print(
+                    f"Rank {rank}: waiting for microbatch {batch_index + 1}.",
+                    flush=True,
+                )
+            data_started = time.perf_counter()
+            batch = next(train_iterator)
+            data_seconds = time.perf_counter() - data_started
+            if debug_first_steps:
+                windows_per_example = batch["window_mask"].sum(dim=1)
+                print(
+                    f"Rank {rank}: got microbatch {batch_index + 1} in "
+                    f"{data_seconds:.2f}s; windows total="
+                    f"{int(batch['window_mask'].sum().item())}, max/example="
+                    f"{int(windows_per_example.max().item())}, input shape="
+                    f"{tuple(batch['input_ids'].shape)}.",
+                    flush=True,
+                )
             batch = _move_batch(batch, device)
-            outputs = model(**{key: batch[key] for key in MODEL_INPUTS})
-            losses = _calculate_loss(outputs, batch, config)
-            optimizer.zero_grad(set_to_none=True)
-            losses["total"].backward()
-            torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
-            if xla_model is None:
-                optimizer.step()
-            else:
-                xla_model.optimizer_step(optimizer)
-            scheduler.step()
+            is_update_step = (
+                (batch_index + 1) % gradient_accumulation_steps == 0
+                or batch_index + 1 == total_microbatches
+            )
+            accumulation_group_start = (
+                batch_index // gradient_accumulation_steps
+            ) * gradient_accumulation_steps
+            accumulation_group_size = min(
+                gradient_accumulation_steps,
+                total_microbatches - accumulation_group_start,
+            )
+            sync_context = (
+                model.no_sync()
+                if distributed_training and not is_update_step
+                else nullcontext()
+            )
+            forward_started = time.perf_counter()
+            with sync_context:
+                outputs = model(**{key: batch[key] for key in MODEL_INPUTS})
+                forward_seconds = time.perf_counter() - forward_started
+                losses = _calculate_loss(outputs, batch, config)
+                (losses["total"] / accumulation_group_size).backward()
+            if debug_first_steps:
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                print(
+                    f"Rank {rank}: microbatch {batch_index + 1} forward/backward "
+                    f"finished in {time.perf_counter() - forward_started:.2f}s "
+                    f"(forward {forward_seconds:.2f}s, update={is_update_step}).",
+                    flush=True,
+                )
+
+            if is_update_step:
+                torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
+                if xla_model is None:
+                    optimizer.step()
+                else:
+                    xla_model.optimizer_step(optimizer)
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                optimizer_steps += 1
+                if optimizer_steps == 1 and device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                    device_index = (
+                        device.index
+                        if device.index is not None
+                        else torch.cuda.current_device()
+                    )
+                    device_name = torch.cuda.get_device_name(device_index)
+                    peak_memory_gib = (
+                        torch.cuda.max_memory_allocated(device) / (1024**3)
+                    )
+                    world_size = (
+                        distributed.get_world_size() if distributed_training else 1
+                    )
+                    print(
+                        f"Rank {rank}/{world_size} completed its first optimizer "
+                        f"step on cuda:{device_index} ({device_name}); peak allocated "
+                        f"memory {peak_memory_gib:.2f} GiB.",
+                        flush=True,
+                    )
+                elif optimizer_steps == 1 and xla_model is not None:
+                    print(
+                        f"TPU XLA rank {rank} completed its first optimizer step "
+                        f"on {device}.",
+                        flush=True,
+                    )
             for name in sums:
                 sums[name] += float(losses[name].detach().cpu())
             batches += 1
@@ -332,6 +436,19 @@ def train_reader(model, train_loader, validation_loader, device, tokenizer, conf
         if not batches:
             raise ValueError("The training split is empty.")
         train_metrics = {key: value / batches for key, value in sums.items()}
+        if distributed_training:
+            metric_names = list(sums)
+            reduced = torch.tensor(
+                [sums[name] for name in metric_names] + [batches],
+                dtype=torch.float64,
+                device=device,
+            )
+            distributed.all_reduce(reduced, op=distributed.ReduceOp.SUM)
+            global_batches = max(1, int(reduced[-1].item()))
+            train_metrics = {
+                name: float(reduced[index].item()) / global_batches
+                for index, name in enumerate(metric_names)
+            }
         if xla_model is not None:
             train_metrics = xla_model.mesh_reduce(
                 f"reader-train-metrics-{epoch}", train_metrics, _average_metrics
@@ -339,8 +456,9 @@ def train_reader(model, train_loader, validation_loader, device, tokenizer, conf
 
         control = None
         if is_master:
+            evaluation_model = model.module if distributed_training else model
             validation_metrics, predictions = evaluate_reader(
-                model, validation_loader, device, tokenizer, config
+                evaluation_model, validation_loader, device, tokenizer, config
             )
             history.append({"epoch": epoch, "train": train_metrics, "validation": validation_metrics})
             with (run_dir / "training_history.json").open("w", encoding="utf-8") as file:
@@ -404,7 +522,8 @@ def train_reader(model, train_loader, validation_loader, device, tokenizer, conf
                 torch.save(
                     {
                         "model_state": {
-                            key: value.detach().cpu() for key, value in model.state_dict().items()
+                            key: value.detach().cpu()
+                            for key, value in evaluation_model.state_dict().items()
                         },
                         "model_name": config["model_name"],
                         "use_graph": config["use_graph"],
@@ -422,7 +541,15 @@ def train_reader(model, train_loader, validation_loader, device, tokenizer, conf
                 "stop": patience_count >= config.get("early_stopping_patience", 2),
             }
 
-        if xla_model is not None:
+        if distributed_training:
+            control_object = [control]
+            distributed.broadcast_object_list(
+                control_object,
+                src=0,
+                group=distributed_control_group,
+            )
+            control = control_object[0]
+        elif xla_model is not None:
             control = xla_model.mesh_reduce(
                 f"reader-control-{epoch}", control, lambda values: values[0]
             )

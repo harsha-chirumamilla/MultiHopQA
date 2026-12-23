@@ -7,6 +7,67 @@ from multihopqa.graph.builder import build_adjacency
 ANSWER_TYPES = {"yes": 0, "no": 1, "span": 2}
 
 
+def _pad_context_window(
+    tokenizer,
+    question_ids,
+    context_ids,
+    context_offsets,
+    context_start,
+    max_sequence_length,
+):
+    """Build one padded pair encoding and map context offsets to the full text."""
+    if tokenizer.cls_token_id is None or tokenizer.sep_token_id is None:
+        raise ValueError("The reader tokenizer must define BERT-style CLS and SEP tokens.")
+
+    input_ids = (
+        [tokenizer.cls_token_id]
+        + list(question_ids)
+        + [tokenizer.sep_token_id]
+        + list(context_ids)
+        + [tokenizer.sep_token_id]
+    )
+    token_type_ids = (
+        [0] * (len(question_ids) + 2) + [1] * (len(context_ids) + 1)
+    )
+    offset_mapping = (
+        [(0, 0)] * (len(question_ids) + 2)
+        + [
+            tuple(offset)
+            for offset in context_offsets[
+                context_start : context_start + len(context_ids)
+            ]
+        ]
+        + [(0, 0)]
+    )
+    if len(offset_mapping) != len(input_ids):
+        raise ValueError("Tokenizer returned inconsistent context-offset lengths.")
+
+    padding_length = max_sequence_length - len(input_ids)
+    if padding_length < 0:
+        raise ValueError(
+            "A manually constructed reader window exceeds max_sequence_length."
+        )
+    attention_mask = [1] * len(input_ids)
+    pad_id = tokenizer.pad_token_id
+    pad_type_id = getattr(tokenizer, "pad_token_type_id", 0)
+    padding_ids = [pad_id] * padding_length
+    padding_types = [pad_type_id] * padding_length
+    padding_attention = [0] * padding_length
+    padding_offsets = [(0, 0)] * padding_length
+    if getattr(tokenizer, "padding_side", "right") == "left":
+        input_ids = padding_ids + input_ids
+        token_type_ids = padding_types + token_type_ids
+        attention_mask = padding_attention + attention_mask
+        offset_mapping = padding_offsets + offset_mapping
+    else:
+        input_ids += padding_ids
+        token_type_ids += padding_types
+        attention_mask += padding_attention
+        offset_mapping += padding_offsets
+
+    return input_ids, attention_mask, token_type_ids, offset_mapping
+
+
 class HotpotQAReaderCollator:
     """Build overlapping context windows and align answer and evidence labels."""
 
@@ -137,20 +198,77 @@ class HotpotQAReaderCollator:
             )
             adjacencies.append(build_adjacency(nodes))
 
-        encoded = self.tokenizer(
-            questions,
-            contexts,
-            max_length=self.max_sequence_length,
-            truncation="only_second",
-            stride=self.stride,
-            return_overflowing_tokens=True,
-            padding="max_length",
-            return_offsets_mapping=True,
-            return_tensors="pt",
-        )
-        window_to_example = encoded.pop("overflow_to_sample_mapping").tolist()
-        offsets = encoded.pop("offset_mapping")
         batch_size = len(examples)
+        question_encodings = self.tokenizer(
+            questions,
+            add_special_tokens=False,
+            padding=False,
+            truncation=False,
+            return_attention_mask=False,
+            return_token_type_ids=False,
+        )
+        context_encodings = self.tokenizer(
+            contexts,
+            add_special_tokens=False,
+            padding=False,
+            truncation=False,
+            return_attention_mask=False,
+            return_token_type_ids=False,
+            return_offsets_mapping=True,
+            verbose=False,
+        )
+        special_token_count = self.tokenizer.num_special_tokens_to_add(pair=True)
+        if special_token_count != 3:
+            raise ValueError(
+                "The reader collator currently expects a BERT pair format with "
+                "three special tokens."
+            )
+        window_to_example = []
+        encoded_input_ids = []
+        encoded_attention_masks = []
+        encoded_token_type_ids = []
+        offsets = []
+        for example_index in range(batch_size):
+            question_ids = question_encodings["input_ids"][example_index]
+            context_ids = context_encodings["input_ids"][example_index]
+            context_offsets = context_encodings["offset_mapping"][example_index]
+            context_capacity = (
+                self.max_sequence_length - len(question_ids) - special_token_count
+            )
+            if context_capacity < 1:
+                raise ValueError(
+                    f"Question in example {examples[example_index]['id']} leaves no "
+                    "room for context tokens at the configured max_sequence_length."
+                )
+            overlap = min(self.stride, context_capacity - 1)
+            step = context_capacity - overlap
+            context_start = 0
+            while True:
+                context_end = min(context_start + context_capacity, len(context_ids))
+                window = _pad_context_window(
+                    self.tokenizer,
+                    question_ids,
+                    context_ids[context_start:context_end],
+                    context_offsets,
+                    context_start,
+                    self.max_sequence_length,
+                )
+                input_ids, attention_mask, token_type_ids, window_offsets = window
+                encoded_input_ids.append(input_ids)
+                encoded_attention_masks.append(attention_mask)
+                encoded_token_type_ids.append(token_type_ids)
+                offsets.append(window_offsets)
+                window_to_example.append(example_index)
+                if context_end >= len(context_ids):
+                    break
+                context_start += step
+
+        encoded = {
+            "input_ids": torch.tensor(encoded_input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(encoded_attention_masks, dtype=torch.long),
+            "token_type_ids": torch.tensor(encoded_token_type_ids, dtype=torch.long),
+        }
+        offsets = torch.tensor(offsets, dtype=torch.long)
         sequence_length = encoded["input_ids"].shape[1]
         window_counts = [window_to_example.count(index) for index in range(batch_size)]
         max_windows = max(window_counts)

@@ -75,14 +75,39 @@ class HotpotQAReader(nn.Module):
         adjacency,
     ):
         batch_size, window_count, sequence_length = input_ids.shape
-        encoded = self.encoder(
-            input_ids=input_ids.reshape(-1, sequence_length),
-            attention_mask=attention_mask.reshape(-1, sequence_length),
-            token_type_ids=token_type_ids.reshape(-1, sequence_length),
-        )
-        token_states = encoded.last_hidden_state.view(
-            batch_size, window_count, sequence_length, self.encoder_size
-        )
+        flat_input_ids = input_ids.reshape(-1, sequence_length)
+        flat_attention_mask = attention_mask.reshape(-1, sequence_length)
+        flat_token_type_ids = token_type_ids.reshape(-1, sequence_length)
+        if input_ids.device.type == "xla":
+            # Keep the TPU encoder batch shape static across masked windows.
+            encoded = self.encoder(
+                input_ids=flat_input_ids,
+                attention_mask=flat_attention_mask,
+                token_type_ids=flat_token_type_ids,
+            )
+            token_states = encoded.last_hidden_state.view(
+                batch_size, window_count, sequence_length, self.encoder_size
+            )
+        else:
+            flat_window_mask = window_mask.reshape(-1)
+            valid_window_indices = flat_window_mask.nonzero(as_tuple=True)[0]
+            if valid_window_indices.numel() == 0:
+                raise ValueError("Reader batch has no valid context windows.")
+            encoded = self.encoder(
+                input_ids=flat_input_ids.index_select(0, valid_window_indices),
+                attention_mask=flat_attention_mask.index_select(0, valid_window_indices),
+                token_type_ids=flat_token_type_ids.index_select(0, valid_window_indices),
+            )
+            flat_token_states = encoded.last_hidden_state.new_zeros(
+                (batch_size * window_count, sequence_length, self.encoder_size)
+            ).index_copy(
+                0,
+                valid_window_indices,
+                encoded.last_hidden_state,
+            )
+            token_states = flat_token_states.view(
+                batch_size, window_count, sequence_length, self.encoder_size
+            )
 
         node_count = node_mask.shape[1]
         sentence_features, sentence_token_counts = self._pool_sentences(

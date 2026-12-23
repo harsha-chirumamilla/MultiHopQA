@@ -44,6 +44,8 @@ def make_kernel_runner(
     training_script="src/train.py",
     model_config="configs/models/bert_reader.yaml",
     batch_size=None,
+    microbatch_size=None,
+    epochs=None,
 ):
     encoded_lines = textwrap.wrap(archive_b64, width=100)
     archive_literal = "\n".join(f'    "{line}"' for line in encoded_lines)
@@ -62,6 +64,8 @@ def make_kernel_runner(
         TRAINING_SCRIPT = "__TRAINING_SCRIPT__"
         MODEL_CONFIG = "__MODEL_CONFIG__"
         BATCH_SIZE = __BATCH_SIZE__
+        MICROBATCH_SIZE = __MICROBATCH_SIZE__
+        EPOCHS = __EPOCHS__
         PROJECT_ARCHIVE = (
             __ARCHIVE_LITERAL__
         )
@@ -132,6 +136,10 @@ def make_kernel_runner(
                 command.extend(["--model-config", MODEL_CONFIG])
                 if BATCH_SIZE is not None:
                     command.extend(["--batch-size", str(BATCH_SIZE)])
+                if MICROBATCH_SIZE is not None:
+                    command.extend(["--microbatch-size", str(MICROBATCH_SIZE)])
+                if EPOCHS is not None:
+                    command.extend(["--epochs", str(EPOCHS)])
             subprocess.run(
                 command,
                 cwd=project_dir,
@@ -148,6 +156,8 @@ def make_kernel_runner(
     runner = runner.replace("__TRAINING_SCRIPT__", training_script)
     runner = runner.replace("__MODEL_CONFIG__", model_config)
     runner = runner.replace("__BATCH_SIZE__", repr(batch_size))
+    runner = runner.replace("__MICROBATCH_SIZE__", repr(microbatch_size))
+    runner = runner.replace("__EPOCHS__", repr(epochs))
     return runner.replace("__TRAIN_DEVICE__", train_device)
 
 
@@ -165,6 +175,8 @@ def write_kernel_bundle(
     training_script="src/train.py",
     model_config="configs/models/bert_reader.yaml",
     batch_size=None,
+    microbatch_size=None,
+    epochs=None,
 ):
     if accelerator not in {"gpu", "cpu", "tpu"}:
         raise ValueError(f"Unsupported Kaggle accelerator: {accelerator}")
@@ -172,10 +184,12 @@ def write_kernel_bundle(
     (directory / KERNEL_CODE_FILE).write_text(
         make_kernel_runner(
             make_project_archive(),
-            train_device="xla" if accelerator == "tpu" else "auto",
+            train_device={"gpu": "cuda", "cpu": "cpu", "tpu": "xla"}[accelerator],
             training_script=training_script,
             model_config=model_config,
             batch_size=batch_size,
+            microbatch_size=microbatch_size,
+            epochs=epochs,
         ),
         encoding="utf-8",
     )
@@ -266,6 +280,19 @@ def parse_args():
         help="Override the model config batch size for the joint QA reader.",
     )
     parser.add_argument(
+        "--microbatch-size",
+        type=int,
+        help=(
+            "Per-process microbatch size for the joint QA reader. Gradient "
+            "accumulation preserves the requested global batch size."
+        ),
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        help="Override the configured number of epochs for the joint QA reader.",
+    )
+    parser.add_argument(
         "--staging-dir",
         type=Path,
         help="Keep the generated upload files in this directory for inspection.",
@@ -275,8 +302,21 @@ def parse_args():
         parser.error("--transformer-baseline cannot be combined with --reader gat")
     if arguments.batch_size is not None and arguments.batch_size < 1:
         parser.error("--batch-size must be a positive integer")
-    if arguments.transformer_baseline and arguments.batch_size is not None:
-        parser.error("--batch-size is currently supported only for the joint QA reader")
+    if arguments.microbatch_size is not None and arguments.microbatch_size < 1:
+        parser.error("--microbatch-size must be a positive integer")
+    if arguments.epochs is not None and arguments.epochs < 1:
+        parser.error("--epochs must be a positive integer")
+    if arguments.transformer_baseline and (
+        arguments.batch_size is not None
+        or arguments.microbatch_size is not None
+        or arguments.epochs is not None
+    ):
+        parser.error(
+            "--batch-size, --microbatch-size, and --epochs are supported only "
+            "for the joint QA reader"
+        )
+    if arguments.microbatch_size is not None and arguments.batch_size is None:
+        parser.error("--microbatch-size requires --batch-size")
     if not arguments.kernel_id or arguments.kernel_id.count("/") != 1:
         parser.error("--kernel-id must be Kaggle's owner/slug, or set KAGGLE_KERNEL_ID")
     owner, slug = arguments.kernel_id.split("/", maxsplit=1)
@@ -313,6 +353,8 @@ def main():
             training_script=training_script,
             model_config=model_config,
             batch_size=arguments.batch_size,
+            microbatch_size=arguments.microbatch_size,
+            epochs=arguments.epochs,
         )
         subprocess.run(build_push_command(staging_dir, accelerator), check=True)
     else:
@@ -327,6 +369,8 @@ def main():
                 training_script=training_script,
                 model_config=model_config,
                 batch_size=arguments.batch_size,
+                microbatch_size=arguments.microbatch_size,
+                epochs=arguments.epochs,
             )
             subprocess.run(build_push_command(staging_dir, accelerator), check=True)
 
