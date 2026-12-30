@@ -23,6 +23,8 @@ MODEL_INPUTS = (
     "window_mask",
     "node_mask",
     "adjacency",
+    "edge_types",
+    "edge_confidence",
 )
 
 
@@ -34,8 +36,10 @@ def _move_batch(batch, device):
 
 
 def _calculate_loss(outputs, batch, config):
+    type_weights = config.get("answer_type_weights")
     answer_type_loss = F.cross_entropy(
-        outputs["answer_type_logits"], batch["answer_type_labels"]
+        outputs["answer_type_logits"], batch["answer_type_labels"],
+        weight=outputs["answer_type_logits"].new_tensor(type_weights) if type_weights else None,
     )
 
     node_losses = F.binary_cross_entropy_with_logits(
@@ -71,43 +75,64 @@ def _calculate_loss(outputs, batch, config):
     }
 
 
-def _decode_span(start_logits, end_logits, context_mask, sentence_ids, input_ids,
-                 tokenizer, max_answer_length, allowed_sentences):
-    """Select a valid span within one predicted supporting sentence."""
-    window_count, sequence_length = start_logits.shape
+def _span_scores(start_logits, end_logits, context_mask, sentence_ids,
+                 max_answer_length, allowed_sentences):
+    """Score only possible end positions within the maximum span length."""
+    sequence_length = start_logits.shape[-1]
     positions = torch.arange(sequence_length, device=start_logits.device)
-    starts = positions.view(1, sequence_length, 1)
-    ends = positions.view(1, 1, sequence_length)
-    ordered = ends >= starts
-    short_enough = (ends - starts) < max_answer_length
-    same_sentence = sentence_ids.unsqueeze(2) == sentence_ids.unsqueeze(1)
+    span_width = min(max(0, max_answer_length), sequence_length)
+    lengths = torch.arange(span_width, device=start_logits.device)
+    ends = positions[:, None] + lengths
+    in_window = ends < sequence_length
+    ends = ends.clamp(max=sequence_length - 1)
+    if allowed_sentences:
+        allowed = torch.as_tensor(allowed_sentences, device=sentence_ids.device)
+        context_mask = context_mask & torch.isin(sentence_ids, allowed)
     valid = (
         context_mask.unsqueeze(2)
-        & context_mask.unsqueeze(1)
+        & context_mask[:, ends]
         & (sentence_ids.unsqueeze(2) >= 0)
-        & same_sentence
-        & ordered
-        & short_enough
+        & (sentence_ids.unsqueeze(2) == sentence_ids[:, ends])
+        & in_window
     )
-    if allowed_sentences:
-        allowed = torch.zeros_like(sentence_ids, dtype=torch.bool)
-        for sentence_id in allowed_sentences:
-            allowed |= sentence_ids == sentence_id
-        valid &= allowed.unsqueeze(2) & allowed.unsqueeze(1)
+    return (start_logits.unsqueeze(2) + end_logits[:, ends]).masked_fill(~valid, -torch.inf)
 
-    scores = start_logits.unsqueeze(2) + end_logits.unsqueeze(1)
-    scores = scores.masked_fill(~valid, -10000.0)
+
+def _best_span_indices(scores, length_penalty=0.0):
+    if not scores.numel():
+        return None
+    if length_penalty:
+        lengths = torch.arange(scores.shape[-1], device=scores.device)
+        scores = scores - length_penalty * lengths
     best_flat = int(scores.reshape(-1).argmax().item())
-    pair_count = sequence_length * sequence_length
-    window_index = best_flat // pair_count
-    pair_index = best_flat % pair_count
-    start_index, end_index = divmod(pair_index, sequence_length)
-    if not valid[window_index, start_index, end_index]:
+    window_index, pair_index = divmod(best_flat, scores.shape[1] * scores.shape[2])
+    start_index, length_offset = divmod(pair_index, scores.shape[2])
+    if not torch.isfinite(scores[window_index, start_index, length_offset]):
+        return None
+    return window_index, start_index, start_index + length_offset
+
+
+def _span_text(indices, input_ids, tokenizer, source_context=None, source_offsets=None):
+    if indices is None:
         return ""
+    window_index, start_index, end_index = indices
+    if source_context is not None and source_offsets is not None:
+        char_start = int(source_offsets[window_index, start_index, 0])
+        char_end = int(source_offsets[window_index, end_index, 1])
+        return source_context[char_start:char_end].strip()
     return tokenizer.decode(
         input_ids[window_index, start_index : end_index + 1].tolist(),
         skip_special_tokens=True,
     ).strip()
+
+
+def _decode_span(start_logits, end_logits, context_mask, sentence_ids, input_ids,
+                 tokenizer, max_answer_length, allowed_sentences):
+    if max_answer_length < 1:
+        return ""
+    scores = _span_scores(start_logits, end_logits, context_mask, sentence_ids,
+                          max_answer_length, allowed_sentences)
+    return _span_text(_best_span_indices(scores), input_ids, tokenizer)
 
 
 def _select_support_indices(logits, node_mask, top_k):
@@ -116,6 +141,100 @@ def _select_support_indices(logits, node_mask, top_k):
     if count == 0:
         return []
     return logits.masked_fill(~node_mask, -10000.0).topk(count).indices.tolist()
+
+
+def _select_reported_support(logits, node_mask, span_support, logit_threshold):
+    if logit_threshold is None:
+        return span_support
+    selected = (node_mask & (logits >= logit_threshold)).nonzero(as_tuple=True)[0]
+    return selected[logits[selected].argsort(descending=True)].tolist()
+
+
+def _prefer_cross_article_support(logits, node_mask, metadata, support, margin):
+    if len(support) < 2:
+        return support
+    first_title = metadata[support[0]]["title"]
+    if any(metadata[index]["title"] != first_title for index in support[1:]):
+        return support
+
+    other_article = torch.tensor(
+        [node["title"] != first_title for node in metadata],
+        dtype=torch.bool,
+        device=logits.device,
+    )
+    alternative = _select_support_indices(logits, node_mask & other_article, 1)
+    if alternative and logits[support[-1]] - logits[alternative[0]] <= margin:
+        return [*support[:-1], alternative[0]]
+    return support
+
+
+def predict_reader_answer_types(logits, config):
+    bias = config.get("answer_type_logit_bias")
+    if bias is not None:
+        logits = logits + logits.new_tensor(bias)
+    return logits.argmax(dim=-1)
+
+
+def _report_support(support_logits, node_mask, metadata, config):
+    support = _select_support_indices(support_logits, node_mask, config.get("support_top_k", 2))
+    threshold = config.get("support_logit_threshold")
+    reported_support = _select_reported_support(
+        support_logits, node_mask, support, threshold
+    )
+    title_margin = config.get("support_title_margin")
+    if title_margin is not None:
+        eligible = node_mask if threshold is None else node_mask & (support_logits >= threshold)
+        reported_support = _prefer_cross_article_support(
+            support_logits, eligible, metadata, reported_support, title_margin
+        )
+    return [metadata[index] for index in reported_support]
+
+
+def decode_reader_example(outputs, batch, example_index, answer_type, tokenizer, config):
+    metadata = batch["node_metadata"][example_index]
+    node_count = len(metadata)
+    support_logits = outputs["support_logits"][example_index, :node_count]
+    node_mask = batch["node_mask"][example_index, :node_count]
+    answer_boost = config.get("support_answer_logit_boost", 0.0)
+    boost_span = answer_boost and outputs["answer_type_logits"][example_index].argmax().item() == 2
+    if answer_type in (0, 1) and not boost_span:
+        return ("yes", "no")[answer_type], _report_support(support_logits, node_mask, metadata, config)
+
+    answer_top_k = config.get("answer_span_top_k", config.get("support_top_k", 2))
+    if answer_top_k is None:
+        answer_top_k = config.get("support_top_k", 2)
+    allowed_sentences = []
+    if answer_top_k:
+        allowed_sentences = _select_support_indices(support_logits, node_mask, answer_top_k)
+    windows = slice(int(batch["window_mask"][example_index].sum().item()))
+    use_offsets = config.get("decode_from_source", False) and "source_offsets" in batch
+    sentence_ids = batch["token_sentence_ids"][example_index, windows]
+    scores = _span_scores(
+        outputs["start_logits"][example_index, windows],
+        outputs["end_logits"][example_index, windows],
+        batch["context_mask"][example_index, windows],
+        sentence_ids,
+        int(config.get("max_answer_length", 30)),
+        allowed_sentences,
+    )
+    if boost_span:
+        strongest_span = _best_span_indices(scores)
+        if strongest_span is not None:
+            window, start, _ = strongest_span
+            support_logits = support_logits.clone()
+            support_logits[sentence_ids[window, start]] += answer_boost
+    if answer_type in (0, 1):
+        return ("yes", "no")[answer_type], _report_support(support_logits, node_mask, metadata, config)
+
+    indices = _best_span_indices(scores, float(config.get("answer_length_penalty", 0.0)))
+    predicted_answer = _span_text(
+        indices,
+        batch["input_ids"][example_index, windows],
+        tokenizer,
+        source_context=batch["source_contexts"][example_index] if use_offsets else None,
+        source_offsets=batch["source_offsets"][example_index] if use_offsets else None,
+    )
+    return predicted_answer, _report_support(support_logits, node_mask, metadata, config)
 
 
 def audit_reader_span_alignment(data_loader, sample_limit=50):
@@ -189,7 +308,7 @@ def evaluate_reader(model, data_loader, device, tokenizer, config):
                     for key, value in batch.items()
                 }
 
-            predicted_types = outputs["answer_type_logits"].argmax(dim=-1)
+            predicted_types = predict_reader_answer_types(outputs["answer_type_logits"], config)
             span_examples += int((batch["answer_type_labels"] == 2).sum().item())
             span_misses += int(
                 ((batch["answer_type_labels"] == 2) & ~batch["span_available"]).sum().item()
@@ -218,32 +337,10 @@ def evaluate_reader(model, data_loader, device, tokenizer, config):
                                 ),
                             }
                         )
-                metadata = batch["node_metadata"][example_index]
-                node_count = len(metadata)
-                support_logits = outputs["support_logits"][example_index, :node_count]
-                node_mask = batch["node_mask"][example_index, :node_count]
-                allowed_sentences = _select_support_indices(
-                    support_logits, node_mask, config.get("support_top_k", 2)
+                predicted_answer, predicted_support = decode_reader_example(
+                    outputs, batch, example_index, int(predicted_types[example_index].item()),
+                    tokenizer, config,
                 )
-                predicted_support = [metadata[index] for index in allowed_sentences]
-
-                answer_type = int(predicted_types[example_index].item())
-                if answer_type == 0:
-                    predicted_answer = "yes"
-                elif answer_type == 1:
-                    predicted_answer = "no"
-                else:
-                    valid_windows = int(batch["window_mask"][example_index].sum().item())
-                    predicted_answer = _decode_span(
-                        outputs["start_logits"][example_index, :valid_windows],
-                        outputs["end_logits"][example_index, :valid_windows],
-                        batch["context_mask"][example_index, :valid_windows],
-                        batch["token_sentence_ids"][example_index, :valid_windows],
-                        batch["input_ids"][example_index, :valid_windows],
-                        tokenizer,
-                        int(config.get("max_answer_length", 30)),
-                        allowed_sentences,
-                    )
 
                 answer_result = answer_scores(
                     predicted_answer, batch["gold_answers"][example_index]

@@ -1,0 +1,8 @@
+decode_from_source: true
+answer_span_top_k: 0
+max_answer_length: 30
+answer_length_penalty: 0.35
+answer_type_logit_bias: [0.35, 0.0, 0.0]
+support_top_k: 2
+support_title_margin: 3.0
+support_answer_logit_boost: 1.0

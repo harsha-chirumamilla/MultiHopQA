@@ -1,5 +1,6 @@
 dataset_id: hotpotqa/hotpot_qa
 dataset_config: distractor
+revision: 1908d6afbbead072334abe2965f91bd2709910ab
 splits:
   - train
   - validation

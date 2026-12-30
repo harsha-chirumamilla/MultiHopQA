@@ -78,7 +78,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--data-config",
-        default="configs/data/hotpotqa_distractor.yaml",
+        default="configs/data/hotpotqa_distractor_full.yaml",
         help="Dataset config path, relative to the repository folder.",
     )
     parser.add_argument(

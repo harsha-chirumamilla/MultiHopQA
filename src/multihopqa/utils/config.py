@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import yaml
@@ -6,10 +7,10 @@ import yaml
 def load_config(config_path):
     path = Path(config_path)
     with open(path, "r", encoding="utf-8") as config_file:
-        config = yaml.safe_load(config_file)
+        config = json.load(config_file) if path.suffix.lower() == ".json" else yaml.safe_load(config_file)
 
     if not isinstance(config, dict):
-        raise ValueError(f"Configuration must be a YAML mapping: {path}")
+        raise ValueError(f"Configuration must be a mapping: {path}")
 
     return config
 

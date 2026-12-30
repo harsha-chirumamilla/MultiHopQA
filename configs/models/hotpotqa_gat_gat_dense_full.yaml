@@ -1,0 +1,37 @@
+display_name: SpanBridge QA
+model_name: bert-base-uncased
+encoder_revision: 86b5e0934494bd15c9632b12f734a8a67f723594
+use_graph: true
+graph_hidden_size: 256
+attention_heads: 4
+sentence_attention_layers: [gat, gat, dense]
+sentence_attention_head_size: 16
+sentence_ffn_width: 128
+graph_residual: true
+use_typed_edge_bias: false
+use_entity_rarity_prior: false
+graph_token_fusion: additive
+sentence_pooling: question_weighted
+max_sequence_length: 512
+window_stride: 128
+dropout: 0.1
+answer_support_bias: 1.0
+support_top_k: 2
+max_answer_length: 30
+answer_span_top_k: 0
+support_title_margin: 0.25
+batch_size: 32
+microbatch_size: 4
+required_cuda_devices: 2
+epochs: 1
+learning_rate: 2.0e-05
+weight_decay: 0.01
+warmup_ratio: 0.1
+answer_type_loss_weight: 1.0
+support_loss_weight: 1.0
+span_loss_weight: 1.0
+answer_type_weights: [4.0, 4.0, 1.0]
+early_stopping_patience: 2
+seed: 5203
+checkpoint_dir: outputs/checkpoints/gat_gat_dense
+run_dir: outputs/gat_gat_dense

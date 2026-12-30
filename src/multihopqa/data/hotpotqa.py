@@ -27,6 +27,7 @@ def prepare_hotpotqa(config):
             config["dataset_config"],
             split=split_name,
             cache_dir=str(cache_dir),
+            revision=config.get("revision"),
         )
 
         output_path = output_dir / f"{split_name}.jsonl"

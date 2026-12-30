@@ -8,11 +8,13 @@ graph_hidden_size: 128
 attention_heads: 4
 dropout: 0.1
 answer_support_bias: 1.0
+use_typed_edge_bias: true
+use_entity_rarity_prior: true
 support_top_k: 2
 max_answer_length: 30
-batch_size: 16
+batch_size: 32
 per_device_batch_size: 1
-epochs: 3
+epochs: 1
 learning_rate: 0.00002
 weight_decay: 0.01
 warmup_ratio: 0.1

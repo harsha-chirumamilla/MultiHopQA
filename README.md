@@ -1,9 +1,12 @@
-# Graph-Enhanced Multi-Hop QA
+# SpanBridge QA
 
-This project trains and evaluates a graph neural network for multi-hop question
-answering on HotpotQA. It represents each question's candidate evidence as a
-graph of sentences, encodes the question and sentences with BERT, and predicts
-an answer, supporting facts, and (when applicable) an answer span.
+SpanBridge QA uses residual graph-to-dense evidence attention for multi-hop
+question answering on HotpotQA. BERT encodes the question and evidence. Two
+sentence graph-attention layers followed by dense sentence attention support
+joint prediction of answers and supporting facts.
+
+See the [model card](submission/MODEL_CARD.md) for development results and the
+[submission guide](submission/README.md) for the Fullwiki and Distractor bundles.
 
 ## Dataset
 
@@ -32,7 +35,7 @@ their paragraph title and original sentence index. Span-answer records also
 retain all case-insensitive source occurrences as sentence-local character
 offsets, and the preparation summary reports their coverage. Re-run data
 preparation once to add these offsets to existing JSONL files. Dataset settings
-are in `configs/data/hotpotqa_distractor.yaml`.
+are in `configs/data/hotpotqa_distractor_full.yaml`, which pins the dataset revision.
 
 To inspect the prepared data, run:
 
@@ -56,7 +59,19 @@ in the run directory.
 The joint reader takes the question and all titled evidence sentences. It splits
 long contexts into overlapping BERT windows so every supplied sentence can
 contribute. It predicts yes/no or an answer span, scores supporting facts, and
-restricts span decoding to its two highest-scoring evidence sentences.
+can search all supplied sentences for the answer.
+
+Train the SpanBridge QA reader with the pinned full-data configuration on
+two CUDA GPUs.
+
+```bash
+python src/train.py --model-config configs/models/hotpotqa_gat_gat_dense_full.yaml --device cuda
+```
+
+The global batch of 32 uses four examples per GPU and four accumulation steps.
+The checkpoint is written to `outputs/checkpoints/gat_gat_dense/best_reader.pt`.
+
+### Reference readers
 
 The reference model fine-tunes BERT over the context windows:
 
@@ -70,6 +85,14 @@ evaluation, adding two graph-attention layers over sentence representations:
 ```bash
 python src/train.py --model-config configs/models/gat_reader.yaml
 ```
+
+The graph keeps edge provenance for self, same-paragraph, title-mention, and
+entity-overlap links. Each GAT head learns a small additive attention bias for
+those edge types (20 scalars across both layers). Entity-overlap links also get
+a fixed inverse-paragraph-frequency prior, reducing the influence of entities
+that occur in many candidate paragraphs. Both additions can be disabled
+independently in the GAT model config with `use_typed_edge_bias` and
+`use_entity_rarity_prior`; they add no encoder layers or graph hops.
 
 Both configurations report answer EM/F1, supporting-fact EM/F1, and joint
 metrics. They save the best joint-F1 checkpoint, training history, and
@@ -125,12 +148,12 @@ python scripts/push_to_kaggle.py \
 ```
 
 To keep an effective global batch of 32 on two T4s while using a microbatch of
-4 per GPU, use:
+4 per GPU for SpanBridge QA, use the pinned full-data configuration.
 
 ```bash
 python scripts/push_to_kaggle.py \
   --kernel-id YOUR_KAGGLE_USERNAME/MultihopQA \
-  --reader gat \
+  --model-config configs/models/hotpotqa_gat_gat_dense_full.yaml \
   --gpu \
   --batch-size 32 \
   --microbatch-size 4
@@ -154,7 +177,22 @@ image. For an interactive Kaggle notebook, select a TPU accelerator and run
 `python src/train.py --device auto` (or `--device xla`). The push utility also
 accepts `KAGGLE_KERNEL_ID=owner/slug` instead of `--kernel-id`.
 
-## Evaluation and diagnostics
+## Inference
 
-The project includes scripts for answer and supporting-fact evaluation,
-HotpotQA-specific audits, and graph analysis.
+Use the [prediction CLI](scripts/predict_hotpotqa.py) with a trained checkpoint.
+It accepts official HotpotQA JSON or the Hugging Face Parquet splits.
+
+```bash
+python scripts/predict_hotpotqa.py \
+  --checkpoint outputs/checkpoints/gat_gat_dense/best_reader.pt \
+  --distractor-dev PATH_TO_DEVELOPMENT_SPLIT \
+  --source-spans --output outputs/spanbridge_qa
+```
+
+For Fullwiki, supply `--fullwiki-dev` or `--fullwiki-test`,
+`--train-contexts` pointing to the prepared training JSONL,
+`--bm25-index` with a path to build or reuse, and
+`--fullwiki-decoder configs/models/hotpotqa_gat_gat_dense_fullwiki_decoder.yaml`.
+The CLI can generate its own retrieval seeds or reuse supplied-context
+predictions through `--seed-predictions`. For labeled evaluation, pass the
+official scorer through `--scorer`.

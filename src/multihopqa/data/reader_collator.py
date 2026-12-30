@@ -1,7 +1,11 @@
 import torch
 
 from multihopqa.data.alignment import casefold_span_offsets
-from multihopqa.graph.builder import build_adjacency
+from multihopqa.graph.builder import EDGE_TYPE_COUNT
+from multihopqa.graph.paragraph_completion import (
+    PARAGRAPH_COMPLETION_MODES, complete_paragraph_graph,
+)
+from multihopqa.graph.routing import ROUTING_MODES, build_routed_graph
 
 
 ANSWER_TYPES = {"yes": 0, "no": 1, "span": 2}
@@ -79,6 +83,10 @@ class HotpotQAReaderCollator:
         static_shapes=False,
         static_node_count=256,
         window_padding_multiple=4,
+        graph_routing="anchor",
+        graph_routing_seed=0,
+        graph_paragraph_completion="off",
+        return_span_offsets=False,
     ):
         if not getattr(tokenizer, "is_fast", False):
             raise ValueError("The reader needs a fast tokenizer for offset alignment.")
@@ -93,6 +101,14 @@ class HotpotQAReaderCollator:
             raise ValueError("stride must be non-negative and smaller than max_sequence_length.")
         if static_node_count < 1 or window_padding_multiple < 1:
             raise ValueError("Static shape sizes must be positive.")
+        if graph_routing not in ROUTING_MODES:
+            raise ValueError(f"Unknown graph routing mode: {graph_routing}")
+        if graph_paragraph_completion not in PARAGRAPH_COMPLETION_MODES:
+            raise ValueError(f"Unknown paragraph completion mode: {graph_paragraph_completion}")
+        self.graph_paragraph_completion = graph_paragraph_completion
+        self.return_span_offsets = return_span_offsets
+        self.graph_routing = graph_routing
+        self.graph_routing_seed = graph_routing_seed
         self.tokenizer = tokenizer
         self.max_sequence_length = max_sequence_length
         self.stride = stride
@@ -108,7 +124,7 @@ class HotpotQAReaderCollator:
         answer_candidate_nodes = []
         metadata = []
         labels = []
-        adjacencies = []
+        graphs = []
 
         for example in examples:
             nodes = example["sentences"]
@@ -196,7 +212,13 @@ class HotpotQAReaderCollator:
                     for node in nodes
                 ]
             )
-            adjacencies.append(build_adjacency(nodes))
+            seed = f"{self.graph_routing_seed}:{example['id']}"
+            graph = build_routed_graph(nodes, example["question"], self.graph_routing, seed)
+            graphs.append(
+                complete_paragraph_graph(
+                    graph, nodes, example["question"], self.graph_paragraph_completion, seed
+                )
+            )
 
         batch_size = len(examples)
         question_encodings = self.tokenizer(
@@ -299,6 +321,14 @@ class HotpotQAReaderCollator:
         adjacency = torch.zeros(
             (batch_size, max_nodes, max_nodes), dtype=torch.bool, device=device
         )
+        edge_types = torch.zeros(
+            (batch_size, max_nodes, max_nodes, EDGE_TYPE_COUNT),
+            dtype=torch.bool,
+            device=device,
+        )
+        edge_confidence = torch.zeros(
+            (batch_size, max_nodes, max_nodes), dtype=torch.float, device=device
+        )
         answer_type_labels = torch.empty(batch_size, dtype=torch.long, device=device)
         span_window = torch.zeros(batch_size, dtype=torch.long, device=device)
         span_start = torch.zeros(batch_size, dtype=torch.long, device=device)
@@ -339,7 +369,13 @@ class HotpotQAReaderCollator:
                 node_mask[example_index, node_index] = visible
                 support_labels[example_index, node_index] = labels[example_index][node_index]
             adjacency[example_index, :node_count, :node_count] = torch.tensor(
-                adjacencies[example_index], dtype=torch.bool, device=device
+                graphs[example_index].adjacency, dtype=torch.bool, device=device
+            )
+            edge_types[example_index, :node_count, :node_count] = torch.tensor(
+                graphs[example_index].edge_types, dtype=torch.bool, device=device
+            )
+            edge_confidence[example_index, :node_count, :node_count] = torch.tensor(
+                graphs[example_index].edge_confidence, dtype=torch.float, device=device
             )
 
             answer = str(example["answer"]).strip().casefold()
@@ -389,6 +425,10 @@ class HotpotQAReaderCollator:
                         break
 
         return {
+            **(
+                {"source_contexts": contexts, "source_offsets": [offsets[indices] for indices in window_indices]}
+                if self.return_span_offsets else {}
+            ),
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "token_type_ids": token_type_ids,
@@ -397,6 +437,8 @@ class HotpotQAReaderCollator:
             "window_mask": window_mask,
             "node_mask": node_mask,
             "adjacency": adjacency,
+            "edge_types": edge_types,
+            "edge_confidence": edge_confidence,
             "support_labels": support_labels,
             "answer_type_labels": answer_type_labels,
             "span_window": span_window,

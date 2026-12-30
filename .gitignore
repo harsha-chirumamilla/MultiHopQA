@@ -67,4 +67,6 @@ outputs/checkpoints/*
 # Experiment runs
 experiments/runs/*
 !experiments/runs/.gitkeep
-.idea*
+
+# Historical local ablation artifacts
+/experiments/ablations/graph_edges_20261223/

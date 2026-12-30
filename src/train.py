@@ -11,7 +11,7 @@ import torch.distributed as distributed
 import torch.multiprocessing as multiprocessing
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoConfig, AutoModel, AutoTokenizer
 
 from multihopqa.data.dataset import HotpotJsonlDataset
 from multihopqa.data.reader_collator import HotpotQAReaderCollator
@@ -53,12 +53,21 @@ def resolve_device(requested_device):
     return requested_device
 
 
-def build_model_and_tokenizer(model_config, device, is_master=True):
-    model_name = model_config["model_name"]
-    if is_master:
-        print(f"Loading tokenizer and text encoder: {model_name}")
-    tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
-    encoder = AutoModel.from_pretrained(model_name)
+def build_model_and_tokenizer(model_config, device, is_master=True, *, encoder_assets=None):
+    import string
+    from multihopqa.experiments.sentence_representation import QUESTION_STOPWORDS
+
+    if encoder_assets is None:
+        model_name = model_config["model_name"]
+        revision = model_config.get("encoder_revision")
+        if is_master:
+            print(f"Loading tokenizer and text encoder: {model_name}")
+        tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True, revision=revision)
+        encoder = AutoModel.from_pretrained(model_name, revision=revision)
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(encoder_assets, use_fast=True, local_files_only=True)
+        # Inference loads the complete fine-tuned encoder from the reader checkpoint.
+        encoder = AutoModel.from_config(AutoConfig.from_pretrained(encoder_assets, local_files_only=True))
     # This reader only consumes token-level states. Removing BERT's unused
     # pooler lets DDP use its faster reducer path without unused-grad
     # discovery on every backward pass.
@@ -69,8 +78,21 @@ def build_model_and_tokenizer(model_config, device, is_master=True):
         use_graph=model_config["use_graph"],
         graph_hidden_size=model_config.get("graph_hidden_size", 128),
         attention_heads=model_config.get("attention_heads", 4),
+        graph_layers=model_config.get("graph_layers"),
+        graph_residual=model_config.get("graph_residual", False),
+        sentence_attention_layers=model_config.get("sentence_attention_layers"),
+        sentence_attention_head_size=model_config.get("sentence_attention_head_size", 16),
+        sentence_ffn_width=model_config.get("sentence_ffn_width", 128),
         dropout=model_config["dropout"],
         answer_support_bias=model_config["answer_support_bias"],
+        use_typed_edge_bias=model_config.get("use_typed_edge_bias", True),
+        use_entity_rarity_prior=model_config.get("use_entity_rarity_prior", True),
+        graph_token_fusion=model_config.get("graph_token_fusion", "additive"),
+        sentence_pooling=model_config.get("sentence_pooling", "mean"),
+        question_separator_id=tokenizer.sep_token_id,
+        question_ignored_ids=tokenizer.convert_tokens_to_ids(
+            [*QUESTION_STOPWORDS, *string.punctuation]
+        ),
     ).to(device)
     return model, tokenizer
 
@@ -136,6 +158,10 @@ def build_data_loaders(
         stride=model_config["window_stride"],
         static_shapes=device_type == "xla",
         static_node_count=model_config.get("static_node_count", 256),
+        graph_routing=model_config.get("graph_routing", "anchor"),
+        graph_routing_seed=model_config.get("graph_routing_seed", 0),
+        graph_paragraph_completion=model_config.get("graph_paragraph_completion", "off"),
+        return_span_offsets=model_config.get("decode_from_source", False),
     )
     train_dataset = None
     train_loader = None
@@ -146,6 +172,7 @@ def build_data_loaders(
             batch_size=batch_size,
             shuffle=train_sampler is None,
             sampler=train_sampler,
+            generator=torch.Generator().manual_seed(model_config["seed"]),
             collate_fn=collator,
             num_workers=0,
             pin_memory=device_type == "cuda",
@@ -402,6 +429,10 @@ def xla_worker(index, arguments, model_config, train_file, validation_file):
         stride=model_config["window_stride"],
         static_shapes=True,
         static_node_count=model_config.get("static_node_count", 256),
+        graph_routing=model_config.get("graph_routing", "anchor"),
+        graph_routing_seed=model_config.get("graph_routing_seed", 0),
+        graph_paragraph_completion=model_config.get("graph_paragraph_completion", "off"),
+        return_span_offsets=model_config.get("decode_from_source", False),
     )
     cpu_train_loader = DataLoader(
         train_dataset,
@@ -447,7 +478,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Train the HotpotQA reader.")
     parser.add_argument(
         "--data-config",
-        default="configs/data/hotpotqa_distractor.yaml",
+        default="configs/data/hotpotqa_distractor_full.yaml",
         help="Dataset config path, relative to the repository folder.",
     )
     parser.add_argument(
@@ -512,10 +543,11 @@ def main():
         if arguments.epochs < 1:
             raise ValueError("--epochs must be a positive integer.")
         model_config["epochs"] = arguments.epochs
-    print(
-        "Training "
-        f"{'GAT-enhanced reader' if model_config['use_graph'] else 'BERT reader baseline'}"
-    )
+    sentence_attention = model_config.get("sentence_attention_layers")
+    if sentence_attention:
+        print(f"Training reader with sentence attention stack: {' -> '.join(sentence_attention)}")
+    else:
+        print(f"Training {'GAT-enhanced reader' if model_config['use_graph'] else 'BERT reader baseline'}")
     train_file, validation_file = validate_prepared_data(data_config)
     if arguments.audit_span_alignment:
         tokenizer = AutoTokenizer.from_pretrained(
@@ -556,6 +588,11 @@ def main():
 
     if device_name == "cuda":
         world_size = torch.cuda.device_count()
+        required_devices = model_config.get("required_cuda_devices")
+        if required_devices is not None and world_size != required_devices:
+            raise RuntimeError(
+                f"This configuration requires {required_devices} CUDA devices, but {world_size} are visible."
+            )
         if world_size > 1:
             if model_config["batch_size"] % world_size != 0:
                 raise ValueError(

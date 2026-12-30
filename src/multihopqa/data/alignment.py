@@ -21,8 +21,12 @@ def read_context(context):
     if isinstance(context, list):
         paragraphs = []
         for paragraph in context:
+            if isinstance(paragraph, (list, tuple)) and len(paragraph) == 2:
+                title, sentences = paragraph
+                paragraphs.append((str(title), list(sentences)))
+                continue
             if not isinstance(paragraph, dict):
-                raise ValueError("Each context paragraph must be a dictionary.")
+                raise ValueError("Each context paragraph must be a title and sentences pair or a dictionary.")
             if "title" not in paragraph or "sentences" not in paragraph:
                 raise ValueError("Each paragraph needs a title and sentences.")
             paragraphs.append((str(paragraph["title"]), list(paragraph["sentences"])))

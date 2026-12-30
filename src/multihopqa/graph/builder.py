@@ -1,12 +1,26 @@
-"""Build sentence graphs for one HotpotQA question."""
+"""Build sparse, typed sentence graphs for HotpotQA examples."""
+
+from math import sqrt
+from typing import NamedTuple
 
 from multihopqa.graph.entity_extraction import extract_entities
 from multihopqa.graph.entity_normalization import normalize_entity
 
 
-def _set_undirected_edge(adjacency, first, second):
-    adjacency[first][second] = True
-    adjacency[second][first] = True
+EDGE_TYPE_SELF = 0
+EDGE_TYPE_PARAGRAPH = 1
+EDGE_TYPE_TITLE = 2
+EDGE_TYPE_ENTITY = 3
+EDGE_TYPE_COUNT = 4
+EDGE_TYPE_NAMES = ("self", "paragraph", "title", "entity")
+
+
+class SentenceGraph(NamedTuple):
+    """Adjacency and edge provenance aligned to the sentence-node order."""
+
+    adjacency: list[list[bool]]
+    edge_types: list[list[list[bool]]]
+    edge_confidence: list[list[float]]
 
 
 def _article_key(node, node_index):
@@ -39,13 +53,42 @@ def _contains_phrase(tokens, phrase_tokens):
     )
 
 
-def _build_current_adjacency(sentence_nodes):
+def _set_undirected_relation(
+    edge_types, edge_confidence, first, second, relation, confidence=1.0
+):
+    edge_types[first][second][relation] = True
+    edge_types[second][first][relation] = True
+    edge_confidence[first][second] = max(edge_confidence[first][second], confidence)
+    edge_confidence[second][first] = max(edge_confidence[second][first], confidence)
+
+
+def build_sentence_graph(sentence_nodes):
+    """Build adjacency, multi-label edge types, and confidence priors.
+
+    Paragraph, title, and entity relations remain separate so the GAT can learn
+    relation-specific attention biases. Entity links get a local rarity prior:
+    an entity mentioned in many candidate paragraphs is a weaker bridge than an
+    entity shared by just two paragraphs. The model can still learn to override
+    this prior from its question-conditioned sentence representations.
+    """
     node_count = len(sentence_nodes)
-    adjacency = [[False for _ in range(node_count)] for _ in range(node_count)]
+    edge_types = [
+        [[False for _ in range(EDGE_TYPE_COUNT)] for _ in range(node_count)]
+        for _ in range(node_count)
+    ]
+    edge_confidence = [
+        [0.0 for _ in range(node_count)] for _ in range(node_count)
+    ]
     article_nodes = {}
 
     for node_index, node in enumerate(sentence_nodes):
-        adjacency[node_index][node_index] = True
+        _set_undirected_relation(
+            edge_types,
+            edge_confidence,
+            node_index,
+            node_index,
+            EDGE_TYPE_SELF,
+        )
         article_nodes.setdefault(_article_key(node, node_index), []).append(node_index)
 
     article_anchors = {}
@@ -60,11 +103,17 @@ def _build_current_adjacency(sentence_nodes):
             sentence_nodes[anchor].get("title", "")
         ).split()
 
-        # Preserve article-level context with O(n) star edges instead of an
-        # all-to-all clique among the article's sentences.
+        # Preserve paragraph context with O(n) star edges. Edge provenance keeps
+        # this relation distinguishable from cross-paragraph evidence links.
         for node_index in node_indexes:
             if node_index != anchor:
-                _set_undirected_edge(adjacency, anchor, node_index)
+                _set_undirected_relation(
+                    edge_types,
+                    edge_confidence,
+                    anchor,
+                    node_index,
+                    EDGE_TYPE_PARAGRAPH,
+                )
 
     title_targets = [
         (article_key, title_tokens, article_anchors[article_key])
@@ -78,7 +127,13 @@ def _build_current_adjacency(sentence_nodes):
             if target_article == source_article:
                 continue
             if _contains_phrase(sentence_tokens, title_tokens):
-                _set_undirected_edge(adjacency, node_index, target_anchor)
+                _set_undirected_relation(
+                    edge_types,
+                    edge_confidence,
+                    node_index,
+                    target_anchor,
+                    EDGE_TYPE_TITLE,
+                )
 
     entity_to_article_nodes = {}
     for node_index, node in enumerate(sentence_nodes):
@@ -91,13 +146,13 @@ def _build_current_adjacency(sentence_nodes):
                 ).append(node_index)
 
     for article_nodes_by_entity in entity_to_article_nodes.values():
-        if len(article_nodes_by_entity) < 2:
+        article_count = len(article_nodes_by_entity)
+        if article_count < 2:
             continue
 
-        # Entity overlap is useful as a cross-document bridge. Within one
-        # document the article hub already carries context, so collapse
-        # repeated mentions to one representative per article and connect
-        # those representatives with a sparse star.
+        # Collapse repeated mentions within one paragraph to a single sentence
+        # representative. Scale common-entity bridges down to limit noisy hubs.
+        entity_confidence = sqrt(2.0 / article_count)
         representatives = [
             min(
                 node_indexes,
@@ -107,11 +162,22 @@ def _build_current_adjacency(sentence_nodes):
         ]
         representative = representatives[0]
         for node_index in representatives[1:]:
-            _set_undirected_edge(adjacency, representative, node_index)
+            _set_undirected_relation(
+                edge_types,
+                edge_confidence,
+                representative,
+                node_index,
+                EDGE_TYPE_ENTITY,
+                confidence=entity_confidence,
+            )
 
-    return adjacency
+    adjacency = [
+        [any(relation_mask) for relation_mask in row]
+        for row in edge_types
+    ]
+    return SentenceGraph(adjacency, edge_types, edge_confidence)
 
 
 def build_adjacency(sentence_nodes):
-    """Build a sentence graph with article hubs and entity links."""
-    return _build_current_adjacency(sentence_nodes)
+    """Build the binary adjacency matrix used by diagnostics and legacy code."""
+    return build_sentence_graph(sentence_nodes).adjacency

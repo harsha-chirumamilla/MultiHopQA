@@ -191,7 +191,7 @@ def main():
     parser = argparse.ArgumentParser(description="Audit prepared HotpotQA files.")
     parser.add_argument(
         "--config",
-        default="configs/data/hotpotqa_distractor.yaml",
+        default="configs/data/hotpotqa_distractor_full.yaml",
         help="Path to the data YAML file, relative to the repository folder.",
     )
     arguments = parser.parse_args()
